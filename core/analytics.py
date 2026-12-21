@@ -181,6 +181,19 @@ def compute_analytics(trades: list[dict] | None = None) -> dict:
     std_pnl = math.sqrt(variance)
     sharpe = round(mean_pnl / std_pnl, 3) if std_pnl > 0 else 0
 
+    # Skewness and excess kurtosis for DSR
+    skewness = 0.0
+    kurtosis_excess = 0.0
+    if total > 2 and std_pnl > 0:
+        skewness = sum((p - mean_pnl) ** 3 for p in pnls) / (total * std_pnl ** 3)
+        kurtosis_excess = sum((p - mean_pnl) ** 4 for p in pnls) / (total * std_pnl ** 4) - 3.0
+
+    # Estimated cost impact on total P&L
+    avg_premium = abs(mean_pnl) * 2 if mean_pnl != 0 else 100
+    est_cost_per_trade = compute_transaction_costs(avg_premium, 65, is_sell=True)["total"]
+    total_est_costs = round(est_cost_per_trade * total, 2)
+    cost_adjusted_pnl = round(sum(pnls) - total_est_costs, 2)
+
     # Streaks
     current_streak = 0
     max_win_streak = 0
@@ -223,6 +236,15 @@ def compute_analytics(trades: list[dict] | None = None) -> dict:
             "avg_pnl": round(sum(pnl_list) / len(pnl_list), 2),
         }
 
+    # Deflated Sharpe: assumes 5 strategy variants tested (conservative)
+    dsr = deflated_sharpe_ratio(
+        observed_sharpe=sharpe,
+        num_trials=5,
+        num_trades=total,
+        skewness=round(skewness, 3),
+        kurtosis_excess=round(kurtosis_excess, 3),
+    )
+
     return {
         "overall": {
             "total_trades": total,
@@ -233,7 +255,12 @@ def compute_analytics(trades: list[dict] | None = None) -> dict:
             "expectancy": expectancy,
             "max_drawdown": max_dd,
             "sharpe_ratio": sharpe,
+            "deflated_sharpe": dsr,
+            "skewness": round(skewness, 3),
+            "kurtosis_excess": round(kurtosis_excess, 3),
             "total_pnl": round(sum(pnls), 2),
+            "est_total_costs": total_est_costs,
+            "cost_adjusted_pnl": cost_adjusted_pnl,
         },
         "by_hour": _group_stats(trades, lambda t: t.get("entry_hour", 0)),
         "by_confidence": _group_stats(trades, lambda t: t.get("signal_confidence", "UNKNOWN")),
@@ -307,7 +334,12 @@ def generate_report(analytics: dict | None = None) -> str:
         f"  Expectancy:      {o['expectancy']:+.2f} per trade",
         f"  Max Drawdown:    {o['max_drawdown']:.2f}",
         f"  Sharpe Ratio:    {o['sharpe_ratio']}",
+        f"  Deflated Sharpe: {o['deflated_sharpe']:.2%} (prob edge is real, >95% = good)",
+        f"  Skewness:        {o['skewness']}",
+        f"  Excess Kurtosis: {o['kurtosis_excess']}",
         f"  Total PnL:       {o['total_pnl']:+.2f}",
+        f"  Est. Costs:      -{o['est_total_costs']:,.2f} (STT+brokerage+slippage)",
+        f"  Cost-Adj PnL:    {o['cost_adjusted_pnl']:+,.2f}",
         "",
     ]
 
@@ -361,6 +393,84 @@ def generate_report(analytics: dict | None = None) -> str:
     lines.append("")
 
     return "\n".join(lines)
+
+
+def compute_transaction_costs(
+    premium: float,
+    quantity: int,
+    is_sell: bool = False,
+    n_legs: int = 1,
+) -> dict:
+    """Realistic NSE option transaction cost model (Nov 2026 rates).
+
+    Research: costs reduce naive backtest returns by 0.5-3% annually.
+    Must apply point-in-time rates: STT changed Oct 2024 and Apr 2026.
+    """
+    turnover = premium * quantity
+    brokerage = 20.0 * n_legs
+    stt = turnover * 0.0015 if is_sell else 0.0  # 0.15% sell side (Apr 2026)
+    exchange_txn = turnover * 0.0003503 * 2  # both sides
+    sebi_fee = turnover * 0.000001 * 2  # ₹10/crore both sides
+    stamp_duty = turnover * 0.00003 if not is_sell else 0.0  # buy side only
+    gst = (brokerage + exchange_txn + sebi_fee) * 0.18
+    slippage_est = quantity * 2.0  # ₹2/unit ATM estimate
+    total = brokerage + stt + exchange_txn + sebi_fee + stamp_duty + gst + slippage_est
+    return {
+        "brokerage": round(brokerage, 2),
+        "stt": round(stt, 2),
+        "exchange_txn": round(exchange_txn, 2),
+        "stamp_duty": round(stamp_duty, 2),
+        "gst": round(gst, 2),
+        "slippage_est": round(slippage_est, 2),
+        "total": round(total, 2),
+        "pct_of_turnover": round(total / turnover * 100, 2) if turnover > 0 else 0,
+    }
+
+
+def deflated_sharpe_ratio(
+    observed_sharpe: float,
+    num_trials: int,
+    num_trades: int,
+    skewness: float = 0.0,
+    kurtosis_excess: float = 0.0,
+) -> float:
+    """Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014).
+
+    Corrects for multiple testing: ~10 trials can produce Sharpe ≈ 1.5
+    from pure luck. A 2.5 Sharpe among 100 tries deflates below 1.0.
+
+    Args:
+        observed_sharpe: The strategy's raw Sharpe ratio.
+        num_trials: Number of strategy variants / parameter combos tested.
+        num_trades: Number of trades in the backtest.
+        skewness: Skewness of trade returns (0 = normal).
+        kurtosis_excess: Excess kurtosis of trade returns (0 = normal).
+
+    Returns:
+        Probability that the observed Sharpe is genuine (0.0-1.0).
+        Values > 0.95 suggest the edge is real.
+    """
+    if num_trials <= 1 or num_trades <= 1 or observed_sharpe <= 0:
+        return 0.0
+
+    import math
+
+    # Expected max Sharpe under null (Euler-Mascheroni approximation)
+    euler_mascheroni = 0.5772156649
+    z = math.sqrt(2 * math.log(num_trials))
+    e_max_sharpe = z - (math.log(math.pi) + euler_mascheroni) / (2 * z)
+
+    # Variance of Sharpe estimator (Lo, 2002) with skew/kurtosis correction
+    sr_var = (1 + 0.25 * (kurtosis_excess - 1) * observed_sharpe**2
+              - skewness * observed_sharpe) / num_trades
+    sr_var = max(sr_var, 1e-10)
+    sr_std = math.sqrt(sr_var)
+
+    # PSR: probability observed Sharpe exceeds the expected max from trials
+    z_score = (observed_sharpe - e_max_sharpe) / sr_std
+    # Approximate CDF of standard normal
+    dsr = 0.5 * (1.0 + math.erf(z_score / math.sqrt(2)))
+    return round(dsr, 4)
 
 
 if __name__ == "__main__":

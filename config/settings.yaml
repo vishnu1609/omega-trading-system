@@ -4,7 +4,7 @@ broker:
   access_token: "${DHAN_ACCESS_TOKEN}"
 
 risk:
-  max_daily_loss: 10000         # 10% of 1L — paper mode: let it rip to stress-test
+  max_daily_loss: 5000          # 5% of 1L — research: daily 5% loss limit consensus
   max_concurrent_positions: 6   # paper mode: allow more concurrent to stress-test
   max_daily_trades: 20          # paper mode: higher limit to gather ML data faster
   sl_buffer_pct: 0.3
@@ -15,7 +15,7 @@ risk:
 
 session:
   start_time: "09:16"           # 1 min after open to skip auction noise
-  end_time: "15:10"             # square-off 5 min before broker RMS kicks in
+  end_time: "15:10"             # hard square-off — all positions closed by 15:10
   square_off_time: "15:10"      # beat Dhan's 15:15 auto-square-off (DH-906)
 
 category_toggle:
@@ -68,7 +68,7 @@ guardrails:
   adx_min_threshold: 10             # suppress signals if ADX < 10 (truly dead market — 14 was blocking valid options moves)
   vwap_warmup_time: "09:30"         # wait for 3 candles before trusting VWAP
   candle_max_staleness_sec: 330     # reject signal if candle > 5.5 min old
-  expiry_day_cutoff: "12:30"        # block new 0-DTE option entries after 12:30
+  expiry_day_cutoff: "13:30"        # block new 0-DTE option entries after 13:30 (research: no 0DTE buys after 1:30 PM)
   step_trail_breakeven_pct: 0.15    # move SL to breakeven at +0.15% profit (~₹35 NIFTY)
   step_trail_lock_pct: 0.30         # lock in 0.15% profit at +0.30% gain (~₹70 NIFTY)
   step_trail_tight_pct: 0.50        # active trailing at +0.50% gain (~₹117 NIFTY)

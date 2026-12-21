@@ -79,7 +79,7 @@ class Guardrails:
         self.candle_max_stale = candle_max_staleness_sec
 
         eh, em = map(int, expiry_day_cutoff.split(":"))
-        self.expiry_cutoff = dt_time(eh, em, tzinfo=IST)
+        self.expiry_cutoff = dt_time(eh, em, tzinfo=IST)  # default 13:30 (research: no 0DTE after 1:30 PM)
 
         self.event_before = event_blackout_minutes_before
         self.event_after = event_blackout_minutes_after
@@ -264,12 +264,12 @@ class Guardrails:
 
     def check_session_killswitch(self, symbol: str) -> GuardrailResult:
         now = datetime.now(IST)
-        kill_time = dt_time(15, 10, tzinfo=IST)
+        kill_time = dt_time(14, 30, tzinfo=IST)
         if now.timetz() >= kill_time:
             return GuardrailResult(
                 False,
-                f"Session kill-switch: past 15:10 — "
-                f"no new entries (square-off imminent)",
+                f"Session kill-switch: past 14:30 — "
+                f"no new entries (late-day trades consistently lose)",
                 "session_killswitch",
             )
         return PASS
@@ -487,6 +487,75 @@ class Guardrails:
                 f"Possible freak tick on {symbol}: {move_pct:.1f}% move "
                 f"(₹{prev_price:.2f}→₹{current_price:.2f}) exceeds {max_move_pct}% threshold",
                 "freak_tick",
+            )
+        return PASS
+
+    # ── Scenario 19: PCR Neutral Band Filter ────────────────────────────
+
+    def check_pcr_filter(self, pcr: float, direction: str,
+                         symbol: str = "") -> GuardrailResult:
+        """Block trades against extreme PCR sentiment.
+
+        Research: PCR 0.85-1.15 = neutral. Below 0.70 = extreme call buying
+        (bearish contrarian), above 1.30 = extreme put buying (bullish contrarian).
+        Block directional trades that fight extreme PCR readings.
+        """
+        if pcr <= 0:
+            return PASS
+        is_bullish = direction == "LONG" and "CE" in symbol.upper() or \
+                     direction == "SHORT" and "PE" in symbol.upper()
+        is_bearish = not is_bullish
+
+        if pcr < 0.70 and is_bullish:
+            return GuardrailResult(
+                False,
+                f"PCR={pcr:.2f} < 0.70 (extreme call buying) — blocking bullish {symbol}. "
+                f"Contrarian signal: market may reverse down",
+                "pcr_extreme_low",
+            )
+        if pcr > 1.30 and is_bearish:
+            return GuardrailResult(
+                False,
+                f"PCR={pcr:.2f} > 1.30 (extreme put buying) — blocking bearish {symbol}. "
+                f"Contrarian signal: market may bounce",
+                "pcr_extreme_high",
+            )
+        return PASS
+
+    # ── Scenario 20: Max Pain Proximity Filter (expiry day) ───────────
+
+    def check_max_pain_filter(self, underlying: str, spot_price: float,
+                              max_pain_strike: int,
+                              india_vix: float = 0.0) -> GuardrailResult:
+        """On expiry day, block directional trades when spot is near max pain.
+
+        Research: BANKNIFTY closes within 100pts of max pain 60% of the time.
+        Conditional accuracy ~72% when VIX < 15 and weekly move < 300pts.
+        When spot is within 100pts of max pain on expiry day, directional
+        trades lose edge — market gravitates toward max pain.
+        """
+        if max_pain_strike <= 0 or spot_price <= 0:
+            return PASS
+
+        now = datetime.now(IST)
+        base = underlying.upper()
+        expiry_day = EXPIRY_DAYS.get(base)
+        if expiry_day is None or expiry_day < 0:
+            return PASS
+        if now.weekday() != expiry_day:
+            return PASS
+
+        distance = abs(spot_price - max_pain_strike)
+        # Tighter filter when VIX is low (higher max pain accuracy)
+        threshold = 75 if (india_vix > 0 and india_vix < 15) else 150
+
+        if distance <= threshold:
+            return GuardrailResult(
+                False,
+                f"MAX_PAIN: {base} spot {spot_price:.0f} within {distance:.0f}pts of "
+                f"max pain {max_pain_strike} on expiry day (threshold={threshold}). "
+                f"Gravitational pull → skip directional trades",
+                "max_pain_proximity",
             )
         return PASS
 

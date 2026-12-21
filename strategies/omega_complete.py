@@ -102,10 +102,10 @@ SHORT_DYNAMIC_SLTP_LEVELS = {
 # Per-underlying spread config: strike width, OTM steps, min credit per share
 # Research: wider wings = higher net credit, better R:R
 SPREAD_CONFIG = {
-    "NIFTY": {"sell_otm": 3, "hedge_otm": 5, "width_target": 100, "MIN_CREDIT": 12.0, "sell_delta": 0.20},
+    "NIFTY": {"sell_otm": 4, "hedge_otm": 8, "width_target": 200, "MIN_CREDIT": 15.0, "sell_delta": 0.20},
     "BANKNIFTY": {"sell_otm": 3, "hedge_otm": 6, "width_target": 200, "MIN_CREDIT": 20.0, "sell_delta": 0.18},
-    "SENSEX": {"sell_otm": 3, "hedge_otm": 5, "width_target": 100, "MIN_CREDIT": 10.0, "sell_delta": 0.20},
-    "FINNIFTY": {"sell_otm": 3, "hedge_otm": 5, "width_target": 100, "MIN_CREDIT": 10.0, "sell_delta": 0.20},
+    "SENSEX": {"sell_otm": 4, "hedge_otm": 8, "width_target": 200, "MIN_CREDIT": 12.0, "sell_delta": 0.20},
+    "FINNIFTY": {"sell_otm": 4, "hedge_otm": 8, "width_target": 200, "MIN_CREDIT": 12.0, "sell_delta": 0.20},
 }
 
 # Spread SLTP: SL/TP as % of net credit received. Ratcheting: SL moves to old TP on level-up.
@@ -125,6 +125,18 @@ SPREAD_SLTP_LEVELS = {
         {"level": 2, "sl_pct": 50.0, "tp_pct": 70.0},
         {"level": 3, "sl_pct": 70.0, "tp_pct": 90.0},
     ],
+}
+
+# Stopped straddle config — research: +₹28,863 with 50% stop vs -₹32,933 iron condor
+STRADDLE_CONFIG = {
+    "vix_min": 13.0,     # below 13 premium too thin
+    "vix_max": 18.0,     # above 18 gamma risk too high
+    "sl_pct": 50.0,      # 50% stop on each leg (best risk-adjusted per TradesViz)
+    "tp_pct": 65.0,      # take profit when combined premium decays 65%
+    "max_concurrent": 2,  # max straddles open at once
+    "min_premium": 80.0,  # min ATM premium to bother (₹ per unit)
+    "entry_window_start": 570,   # 09:30 IST (minutes from midnight)
+    "entry_window_end": 630,     # 10:30 IST
 }
 
 EQUITY_DYNAMIC_SLTP_LEVELS = {
@@ -193,7 +205,7 @@ STOCK_OPTION_DYNAMIC_SLTP_LEVELS = {
 SL_GRACE_SECONDS = 480
 MIN_OPTION_ATR_PCT = 5.0
 MIN_EQUITY_ATR_PCT = 1.5
-BREAKEVEN_PROFIT_PCT = 12.0  # aligned with 0.8R deadband — chandelier handles the rest
+BREAKEVEN_PROFIT_PCT = 5.0  # aligned with 0.5R deadband — chandelier handles the rest
 EQUITY_BREAKEVEN_PROFIT_PCT = 3.0
 MAX_RISK_PER_TRADE = 1500.0
 ATR_SL_MULTIPLIER = 1.5
@@ -386,6 +398,10 @@ class OmegaStrategy:
             self._handle_spread_entry(payload)
             return
 
+        if side == "SELL_STRADDLE":
+            self._handle_straddle_entry(payload)
+            return
+
         # --- SELL/SHORT block: only allow BUY_CE and BUY_PE for now ---
         if side.startswith("SELL") and side not in ("SELL_CE_SPREAD", "SELL_PE_SPREAD"):
             log.info("SELL BLOCKED: naked %s %s — only BUY orders allowed (building sell strategy)", side, symbol)
@@ -413,7 +429,7 @@ class OmegaStrategy:
             score = payload.get("score", 0) + 5
             payload["score"] = score
             log.info("THETA BOOST: +5 score for SELL entry after 12:30 IST (accelerated decay)")
-        late_cutoff = 15 * 60 if self.mode == "paper" else 14 * 60
+        late_cutoff = 14 * 60 + 30 if self.mode == "paper" else 14 * 60
         if is_buy_option and time_minutes >= late_cutoff:
             cutoff_str = "14:30" if self.mode == "paper" else "14:00"
             log.info("LATE ENTRY BLOCK: blocking %s %s after %s IST — theta crush zone", side, symbol, cutoff_str)
@@ -471,8 +487,9 @@ class OmegaStrategy:
                                           f"Score {score:.0f} < {midday_min} in 11:00-13:45 zone")
                 return
 
-        # --- 0-DTE LATE BLOCK: no new 0-DTE long entries after 14:30 ---
-        if is_buy_option and time_minutes >= 14 * 60 + 30:
+        # --- 0-DTE LATE BLOCK: no new 0-DTE long entries after 13:30 ---
+        # Research: no buying 0DTE after 1:30 PM — gamma risk + theta crush
+        if is_buy_option and time_minutes >= 13 * 60 + 30:
             try:
                 inst_name = self._resolve_instrument(symbol) or symbol
                 inst_cfg = self.instruments.get(inst_name, {})
@@ -480,10 +497,10 @@ class OmegaStrategy:
                 if self.option_chain:
                     expiry = self.option_chain.get_nearest_expiry(inst_name)
                     if expiry == datetime.now(IST).strftime("%Y-%m-%d"):
-                        log.info("0DTE_LATE_BLOCK: %s %s blocked — 0-DTE entry after 14:30 IST "
+                        log.info("0DTE_LATE_BLOCK: %s %s blocked — 0-DTE entry after 13:30 IST "
                                  "(theta crush + gamma risk)", side, symbol)
                         self._record_signal_audit(payload, "BLOCKED_0DTE_LATE",
-                                                  "0-DTE entry after 14:30 IST")
+                                                  "0-DTE entry after 13:30 IST")
                         return
             except Exception:
                 pass
@@ -527,6 +544,39 @@ class OmegaStrategy:
                 log.info("CHOP LOCKOUT: %s", chop_check.reason)
                 self._record_signal_audit(payload, "BLOCKED_CHOP", chop_check.reason)
                 return
+
+        # --- PCR sentiment filter (research: neutral 0.85-1.15, block extremes) ---
+        direction_pre = "LONG" if side.startswith("BUY") else "SHORT"
+        if self.guardrails and self.option_chain and inst_name:
+            try:
+                expiry = self._get_nearest_expiry(inst_name)
+                if expiry:
+                    pcr = self.option_chain.compute_pcr(inst_name, expiry)
+                    if pcr > 0:
+                        pcr_check = self.guardrails.check_pcr_filter(pcr, direction_pre, symbol)
+                        if not pcr_check:
+                            log.info("PCR FILTER: %s", pcr_check.reason)
+                            self._record_signal_audit(payload, "BLOCKED_PCR", pcr_check.reason)
+                            return
+
+                    # --- Max pain proximity filter (expiry day only) ---
+                    inst_cfg_mp = self.instruments.get(inst_name, {})
+                    mp_lot = inst_cfg_mp.get("lot_size", 65)
+                    max_pain = self.option_chain.compute_max_pain(inst_name, expiry, lot_size=mp_lot)
+                    if max_pain > 0:
+                        spot = payload.get("close", 0) or sl * 100 if sl and sl < 50 else 0
+                        india_vix_mp = payload.get("india_vix", 0)
+                        if not india_vix_mp and self._day_context:
+                            india_vix_mp = self._day_context.get("vix", {}).get("vix", 0)
+                        if spot > 0:
+                            mp_check = self.guardrails.check_max_pain_filter(
+                                inst_name, spot, max_pain, india_vix=india_vix_mp)
+                            if not mp_check:
+                                log.info("MAX PAIN FILTER: %s", mp_check.reason)
+                                self._record_signal_audit(payload, "BLOCKED_MAX_PAIN", mp_check.reason)
+                                return
+            except Exception as e:
+                log.debug("PCR/MaxPain filter skipped: %s", e)
 
         # --- Multi-timeframe RSI filter ---
         rsi_5m = payload.get("rsi", 50)
@@ -626,26 +676,56 @@ class OmegaStrategy:
         quantity = lot_size * conf_lots
         # Anti-martingale: scale UP after consecutive wins (house money effect)
         if self._consecutive_wins >= 3 and self.mode == "paper":
-            extra_lots = min(self._consecutive_wins - 2, 2)  # max +2 lots bonus
+            extra_lots = min(self._consecutive_wins - 2, 2)
             quantity += lot_size * extra_lots
-            log.info("ANTI-MARTINGALE: %d consecutive wins — +%d lots (qty=%d, house money)",
+            log.info("ANTI-MARTINGALE: %d consecutive wins — +%d lots (qty=%d)",
                      self._consecutive_wins, extra_lots, quantity)
         if self.ml_engine:
             kelly_f = self.ml_engine.kelly_fraction()
             capital = self.guardrails.capital if self.guardrails else 100000
             kelly_risk = capital * kelly_f
-            # Estimate premium per lot (~₹200 avg for ATM index options)
             est_premium_per_lot = 200 * lot_size
             kelly_lots = max(1, int(kelly_risk / est_premium_per_lot))
             if kelly_lots < conf_lots:
                 log.info("KELLY CAP: %d→%d lots (kelly_f=%.3f, risk=₹%.0f)", conf_lots, kelly_lots, kelly_f, kelly_risk)
                 quantity = lot_size * kelly_lots
-        if self._consecutive_losses >= 3:
-            quantity = max(lot_size, quantity // 2)
-            log.info("LOSS REDUCED SIZING: %d consecutive losses — halved to %d", self._consecutive_losses, quantity)
-        elif self._consecutive_losses >= 2:
-            quantity = lot_size
-            log.info("LOSS CAUTION SIZING: %d consecutive losses — capped to 1 lot (%d)", self._consecutive_losses, quantity)
+
+        # ── 3-FACTOR DYNAMIC SIZING (research: drawdown + rolling WR + streak) ──
+        peak_eq = self.guardrails.capital if self.guardrails else 100000
+        cur_eq = self.wallet.balance if self.wallet else peak_eq
+        rolling_wr = 0.50
+        rolling_n = 0
+        if self.memory:
+            exp = self.memory.get_expectancy()
+            rolling_wr = exp.get("win_rate", 0.50)
+            rolling_n = exp.get("sample", 0)
+        dyn_mult = self.re.dynamic_position_multiplier(
+            current_equity=cur_eq,
+            peak_equity=peak_eq,
+            rolling_win_rate=rolling_wr,
+            rolling_sample=rolling_n,
+            consecutive_losses=self._consecutive_losses,
+        )
+        if dyn_mult <= 0.0:
+            log.warning("DYN_SIZE HALT: multiplier=0 — skipping %s %s", side, symbol)
+            self._record_signal_audit(payload, "BLOCKED_DYN_SIZE", f"mult=0 dd/wr/streak")
+            return
+        if dyn_mult < 1.0:
+            old_qty = quantity
+            quantity = max(lot_size, int(quantity * dyn_mult) // lot_size * lot_size)
+            log.info("DYN_SIZE: %.2f × %d → %d", dyn_mult, old_qty, quantity)
+
+        # ── VIX POSITION SCALING (research: full/<13, 75%/13-17, 50%/17-22, 25%/>22) ──
+        india_vix_now = payload.get("india_vix", 0)
+        if not india_vix_now and self._day_context:
+            india_vix_now = self._day_context.get("vix", {}).get("vix", 0)
+        vix_mult = self.re.vix_position_multiplier(india_vix_now)
+        if vix_mult < 1.0 and india_vix_now > 0:
+            old_qty = quantity
+            quantity = max(lot_size, int(quantity * vix_mult) // lot_size * lot_size)
+            if quantity != old_qty:
+                log.info("VIX_SIZE: VIX=%.1f → %.0f%% (%d→%d)", india_vix_now, vix_mult * 100, old_qty, quantity)
+
         if time_minutes < 10 * 60 + 30:
             quantity = lot_size
             log.info("EARLY SESSION SIZING: before 10:30 — capped to 1 lot (%d)", quantity)
@@ -864,24 +944,6 @@ class OmegaStrategy:
                              risk_amount, max_risk_pct, cap_capital, quantity, safe_qty)
                     quantity = safe_qty
 
-        # ── EQUITY CURVE SIZING: reduce on drawdown from peak ──
-        if self.wallet and self.guardrails:
-            peak_capital = self.guardrails.capital
-            current_equity = self.wallet.balance
-            drawdown_pct = (peak_capital - current_equity) / peak_capital * 100 if peak_capital > 0 else 0
-            if drawdown_pct >= 25.0:
-                log.warning("EQUITY HALT: drawdown %.1f%% ≥ 25%% — no new trades", drawdown_pct)
-                self._record_signal_audit(payload, "BLOCKED_DRAWDOWN", f"drawdown {drawdown_pct:.1f}%")
-                return
-            elif drawdown_pct >= 15.0:
-                old_qty = quantity
-                quantity = max(lot_size, (quantity // 4) // lot_size * lot_size)
-                log.info("EQUITY CURVE: drawdown %.1f%% — qty 25%% (%d→%d)", drawdown_pct, old_qty, quantity)
-            elif drawdown_pct >= 10.0:
-                old_qty = quantity
-                quantity = max(lot_size, (quantity // 2) // lot_size * lot_size)
-                log.info("EQUITY CURVE: drawdown %.1f%% — qty 50%% (%d→%d)", drawdown_pct, old_qty, quantity)
-
         signal = Signal(
             strategy=strategy,
             symbol=trade_symbol,
@@ -1062,18 +1124,15 @@ class OmegaStrategy:
         sl_pct = levels[0]["sl_pct"]
         tp_pct = levels[0]["tp_pct"]
 
+        # SL tightening on loss streaks (sizing already handled by 3-factor model above)
         if self._consecutive_losses >= 3:
-            quantity = max(lot_size, (quantity // 3) // lot_size * lot_size)
-            signal.quantity = quantity
             sl_pct = max(sl_pct - 2.0, 3.0)
-            log.info("LOSS RECOVERY SEVERE: %d losses — qty to 1/3 (%d), SL tightened to %.1f%%",
-                     self._consecutive_losses, quantity, sl_pct)
+            log.info("LOSS SL TIGHTEN: %d losses — SL tightened to %.1f%%",
+                     self._consecutive_losses, sl_pct)
         elif self._consecutive_losses >= 2:
-            quantity = max(lot_size, (quantity // 2) // lot_size * lot_size)
-            signal.quantity = quantity
             sl_pct = max(sl_pct - 1.0, 3.0)
-            log.info("LOSS RECOVERY: %d losses — qty halved to %d, SL tightened to %.1f%%",
-                     self._consecutive_losses, quantity, sl_pct)
+            log.info("LOSS SL TIGHTEN: %d losses — SL tightened to %.1f%%",
+                     self._consecutive_losses, sl_pct)
 
         india_vix = payload.get("india_vix", 0)
         if india_vix > 0 and india_vix < 12 and direction == "SHORT":
@@ -1540,6 +1599,218 @@ class OmegaStrategy:
                 duration=f"credit=₹{pos.net_credit:.2f}",
             )
 
+    def _handle_straddle_entry(self, payload: dict) -> None:
+        """Stopped straddle: sell ATM CE + ATM PE with 50% SL per leg.
+        Research: +₹28,863 vs iron condor -₹32,933 (TradesViz, 100 days).
+        Best risk-adjusted when VIX 13-18, choppy regime.
+        """
+        symbol = payload["symbol"]
+        cfg = STRADDLE_CONFIG
+
+        inst_name = self._resolve_instrument(symbol)
+        if not inst_name:
+            log.warning("STRADDLE: unknown instrument %s", symbol)
+            return
+
+        inst_cfg = self.instruments.get(inst_name, {})
+        lot_size = inst_cfg.get("lot_size", 65)
+        quantity = lot_size  # 1 lot for straddles — naked sell risk
+
+        # VIX gate
+        india_vix = payload.get("india_vix", 0) or getattr(self, "_last_vix", 0)
+        if india_vix < cfg["vix_min"] or india_vix > cfg["vix_max"]:
+            log.info("STRADDLE BLOCKED: VIX=%.1f outside [%.0f-%.0f] band",
+                     india_vix, cfg["vix_min"], cfg["vix_max"])
+            self._record_signal_audit(payload, "BLOCKED_STRADDLE_VIX",
+                                      f"VIX {india_vix:.1f} outside band")
+            return
+
+        # Time window gate
+        now_ist = datetime.now(IST)
+        time_minutes = now_ist.hour * 60 + now_ist.minute
+        if time_minutes < cfg["entry_window_start"] or time_minutes > cfg["entry_window_end"]:
+            log.info("STRADDLE BLOCKED: outside entry window %02d:%02d",
+                     now_ist.hour, now_ist.minute)
+            return
+
+        # Max concurrent straddles
+        straddle_count = sum(1 for p in self.pm.open_positions
+                             if p.strategy == "omega_straddle")
+        if straddle_count >= cfg["max_concurrent"]:
+            log.info("STRADDLE BLOCKED: %d/%d concurrent straddles",
+                     straddle_count, cfg["max_concurrent"])
+            return
+
+        # Regime gate: only in choppy/sideways
+        regime = payload.get("regime", "unknown")
+        if regime not in ("choppy", "range_bound", "sideways", "low_vol", "unknown"):
+            log.info("STRADDLE BLOCKED: regime=%s, need choppy/range", regime)
+            self._record_signal_audit(payload, "BLOCKED_STRADDLE_REGIME",
+                                      f"regime={regime}")
+            return
+
+        if not self.option_chain:
+            log.warning("STRADDLE: no option chain resolver")
+            return
+
+        underlying_price = payload.get("close", 0)
+        if underlying_price <= 0:
+            log.warning("STRADDLE: no underlying price for %s", inst_name)
+            return
+
+        strike_step = inst_cfg.get("strike_step", 50)
+        atm_strike = round(underlying_price / strike_step) * strike_step
+
+        ce_contract = self.option_chain.resolve_atm_option(
+            inst_name, underlying_price, "CE", lot_size=lot_size, strike_step=strike_step)
+        pe_contract = self.option_chain.resolve_atm_option(
+            inst_name, underlying_price, "PE", lot_size=lot_size, strike_step=strike_step)
+
+        if not ce_contract or not pe_contract:
+            log.warning("STRADDLE: could not resolve ATM contracts for %s @ %d",
+                        inst_name, atm_strike)
+            return
+
+        combined_premium = ce_contract.mid_price + pe_contract.mid_price
+        if combined_premium < cfg["min_premium"]:
+            log.info("STRADDLE BLOCKED: combined premium ₹%.2f < ₹%.2f min",
+                     combined_premium, cfg["min_premium"])
+            return
+
+        # Guardrails
+        if self.guardrails:
+            max_straddle_loss = combined_premium * quantity * 0.5
+            if hasattr(self.guardrails, 'check_spread_risk'):
+                risk_check = self.guardrails.check_spread_risk(
+                    combined_premium * 0.5, quantity, lot_size)
+                if not risk_check:
+                    log.warning("STRADDLE BLOCKED by guardrail: %s", risk_check.reason)
+                    return
+
+        # Place CE sell leg
+        ce_signal = Signal(
+            strategy="omega_straddle", symbol=ce_contract.trade_symbol,
+            security_id=ce_contract.security_id,
+            exchange_segment=ce_contract.exchange_segment,
+            side="SELL_CE", quantity=quantity,
+            price=ce_contract.mid_price, sl=0, strike=ce_contract.strike,
+        )
+        ce_resp = self.om.place_entry(ce_signal, self.re, instrument=inst_name)
+        if not ce_resp:
+            log.warning("STRADDLE: CE sell leg failed for %s", ce_contract.trade_symbol)
+            return
+
+        # Place PE sell leg
+        pe_signal = Signal(
+            strategy="omega_straddle", symbol=pe_contract.trade_symbol,
+            security_id=pe_contract.security_id,
+            exchange_segment=pe_contract.exchange_segment,
+            side="SELL_PE", quantity=quantity,
+            price=pe_contract.mid_price, sl=0, strike=pe_contract.strike,
+        )
+        pe_resp = self.om.place_entry(pe_signal, self.re, instrument=inst_name)
+        if not pe_resp:
+            log.warning("STRADDLE: PE sell leg failed — unwinding CE", )
+            unwind = Signal(
+                strategy="omega_straddle", symbol=ce_contract.trade_symbol,
+                security_id=ce_contract.security_id,
+                exchange_segment=ce_contract.exchange_segment,
+                side="EXIT", quantity=quantity, price=0,
+            )
+            self.om.place_exit(unwind, "SHORT")
+            return
+
+        ce_fill = ce_resp.fill_price if ce_resp.fill_price > 0 else ce_contract.mid_price
+        pe_fill = pe_resp.fill_price if pe_resp.fill_price > 0 else pe_contract.mid_price
+        total_credit = ce_fill + pe_fill
+
+        # 50% SL on each leg
+        ce_sl = round(ce_fill * (1 + cfg["sl_pct"] / 100), 2)
+        pe_sl = round(pe_fill * (1 + cfg["sl_pct"] / 100), 2)
+        # TP when combined premium decays to 35% (100% - 65% tp_pct)
+        tp_target = round(total_credit * (1 - cfg["tp_pct"] / 100), 2)
+
+        # CE position (sell leg)
+        ce_pos = Position(
+            symbol=ce_contract.trade_symbol,
+            security_id=ce_contract.security_id,
+            exchange_segment=ce_contract.exchange_segment,
+            option_type="CE",
+            direction="SHORT",
+            quantity=quantity,
+            entry_price=ce_fill,
+            sl_price=ce_sl,
+            trail_sl=ce_sl,
+            tp_price=round(ce_fill * 0.35, 2),
+            entry_order_id=ce_resp.order_id,
+            peak_price=ce_fill,
+            strategy="omega_straddle",
+            original_quantity=quantity,
+            confidence=payload.get("confidence", "MEDIUM"),
+            expiry=ce_contract.expiry,
+            underlying=ce_contract.underlying,
+            strike=ce_contract.strike,
+            iv=ce_contract.iv,
+            is_spread=False,
+        )
+        # Straddle metadata on CE position
+        ce_pos.straddle_pair_sid = pe_contract.security_id
+        ce_pos.straddle_total_credit = total_credit
+        ce_pos.straddle_tp_target = tp_target
+        self.pm.add_position(ce_pos)
+
+        # PE position (sell leg)
+        pe_pos = Position(
+            symbol=pe_contract.trade_symbol,
+            security_id=pe_contract.security_id,
+            exchange_segment=pe_contract.exchange_segment,
+            option_type="PE",
+            direction="SHORT",
+            quantity=quantity,
+            entry_price=pe_fill,
+            sl_price=pe_sl,
+            trail_sl=pe_sl,
+            tp_price=round(pe_fill * 0.35, 2),
+            entry_order_id=pe_resp.order_id,
+            peak_price=pe_fill,
+            strategy="omega_straddle",
+            original_quantity=quantity,
+            confidence=payload.get("confidence", "MEDIUM"),
+            expiry=pe_contract.expiry,
+            underlying=pe_contract.underlying,
+            strike=pe_contract.strike,
+            iv=pe_contract.iv,
+            is_spread=False,
+        )
+        pe_pos.straddle_pair_sid = ce_contract.security_id
+        pe_pos.straddle_total_credit = total_credit
+        pe_pos.straddle_tp_target = tp_target
+        self.pm.add_position(pe_pos)
+
+        self.re.record_trade_taken()
+
+        if self.wallet:
+            straddle_margin = total_credit * quantity * 0.5
+            self.wallet.deduct_spread_margin(straddle_margin / quantity, quantity,
+                                              ce_contract.trade_symbol)
+
+        log.info("STRADDLE OPENED: SELL %s @ ₹%.2f + SELL %s @ ₹%.2f | "
+                 "credit=₹%.2f, SL=50%% per leg, qty=%d, VIX=%.1f",
+                 ce_contract.trade_symbol, ce_fill,
+                 pe_contract.trade_symbol, pe_fill,
+                 total_credit, quantity, india_vix)
+
+        self.tg.order_filled(
+            side="SELL_STRADDLE",
+            symbol=f"{ce_contract.trade_symbol}/{pe_contract.trade_symbol}",
+            qty=quantity, price=total_credit,
+            order_id=ce_resp.order_id,
+            strike=f"{atm_strike}",
+            expiry=ce_contract.expiry,
+            iv=ce_contract.iv, oi=ce_contract.oi,
+            score=payload.get("score", 0),
+        )
+
     def monitor_positions(self) -> None:
         """Called every 1s. Implements 5-layer profit engine:
         1. Breakeven lockdown at 3% profit
@@ -1612,6 +1883,45 @@ class OmegaStrategy:
                         continue
                 except Exception:
                     pass
+
+            # --- STRADDLE MONITORING: per-leg 50% SL + combined TP ---
+            if pos.strategy == "omega_straddle" and hasattr(pos, 'straddle_pair_sid'):
+                pair_sid = pos.straddle_pair_sid
+                pair_pos = self.pm.get_position(pair_sid) if pair_sid else None
+
+                # Per-leg SL: short sold option, SL if LTP rises 50% above entry
+                if ltp >= pos.sl_price:
+                    log.info("STRADDLE LEG SL: %s entry=₹%.2f ltp=₹%.2f sl=₹%.2f",
+                             pos.symbol, pos.entry_price, ltp, pos.sl_price)
+                    self._exit_position(pos, ltp, "STRADDLE_LEG_SL")
+                    continue
+
+                # Combined TP: both legs' premium decayed enough
+                if pair_pos:
+                    pair_ltp = 0.0
+                    if self.live_feed:
+                        pair_ltp = self.live_feed.get_ltp(pair_sid, pos.exchange_segment)
+                    if pair_ltp <= 0:
+                        pair_ltp = self.broker.get_ltp(pair_sid, pos.exchange_segment)
+                    if pair_ltp > 0:
+                        combined_now = ltp + pair_ltp
+                        tp_target = getattr(pos, 'straddle_tp_target', 0)
+                        if tp_target > 0 and combined_now <= tp_target:
+                            log.info("STRADDLE TP: combined=₹%.2f <= target=₹%.2f (credit=₹%.2f)",
+                                     combined_now, tp_target,
+                                     getattr(pos, 'straddle_total_credit', 0))
+                            self._exit_position(pos, ltp, "STRADDLE_COMBINED_TP")
+                            self._exit_position(pair_pos, pair_ltp, "STRADDLE_COMBINED_TP")
+                            continue
+
+                # EOD exit: take whatever profit/loss at 15:00
+                if now.hour >= 15:
+                    log.info("STRADDLE EOD: %s closing at EOD, ltp=₹%.2f", pos.symbol, ltp)
+                    self._exit_position(pos, ltp, "STRADDLE_EOD")
+                    continue
+
+                # Straddles skip directional trail — handled above
+                continue
 
             if pos.is_spread and pos.hedge_security_id:
                 try:
@@ -1696,6 +2006,7 @@ class OmegaStrategy:
                 old_trail = pos.trail_sl
                 trail_eval = {"detail": "", "r_multiple": 0, "tier": "", "peak": pos.peak_price, "sl": pos.trail_sl}
             else:
+                india_vix_now = self._day_context.get("vix", {}).get("vix", 0) if self._day_context else 0
                 trail_eval = self.re.evaluate_trail(
                     current_price=ltp,
                     entry_price=pos.entry_price,
@@ -1705,6 +2016,7 @@ class OmegaStrategy:
                     atr_value=premium_atr,
                     hold_seconds=hold_seconds,
                     initial_sl=pos.sl_price,
+                    india_vix=india_vix_now,
                 )
                 pos.peak_price = trail_eval["peak"]
 

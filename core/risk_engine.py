@@ -385,7 +385,7 @@ class RiskEngine:
 
     def kelly_position_size(self, win_rate: float, avg_win_r: float,
                             avg_loss_r: float, capital: float,
-                            fraction: float = 0.5) -> float:
+                            fraction: float = 0.25) -> float:
         if avg_loss_r == 0 or win_rate <= 0 or win_rate >= 1:
             return capital * 0.02
         rr_ratio = abs(avg_win_r / avg_loss_r)
@@ -518,18 +518,22 @@ class RiskEngine:
                        trail_trigger: float = 1.0,
                        atr_value: float = 0.0,
                        hold_seconds: float = 0.0,
-                       initial_sl: float = 0.0) -> dict:
-        """R-multiple Chandelier Exit with 1.5R deadband.
+                       initial_sl: float = 0.0,
+                       india_vix: float = 0.0) -> dict:
+        """R-multiple Chandelier Exit with 0.5R deadband + time/VIX scaling.
 
-        Widened Nov 13 2026: trades at R=0.3 were being trailed out.
-        Deadband raised to 1.5R so no trailing until 1.5× initial risk profit.
+        Research-optimized Nov 23 2026:
+        - Deadband lowered from 1.5R→0.5R (research: Chandelier 10-period/2.0x
+          ATR outperforms at 51.3% WR vs 38.2% fixed)
+        - Time-of-day multiplier: wider before 10 AM, tighter after 14:30
+        - VIX scaling: +25-100% when India VIX > 18
 
         R-multiple tiers:
-          Tier 0 (R < 1.50):  DEADBAND — hold initial SL, zero trailing
-          Tier 1 (1.50-2.50): Breakeven lock + loose chandelier (3.5× ATR)
-          Tier 2 (2.50-3.50): Standard chandelier (3.0× ATR from peak)
-          Tier 3 (3.50-5.00): Momentum ratchet (2.2× ATR from peak)
-          Tier 4 (R >= 5.00): Climax compression (1.5× ATR from peak)
+          Tier 0 (R < 0.50):  DEADBAND — hold initial SL, zero trailing
+          Tier 1 (0.50-1.00): Breakeven lock + loose chandelier (3.5× ATR)
+          Tier 2 (1.00-2.00): Standard chandelier (2.5× ATR from peak)
+          Tier 3 (2.00-3.50): Momentum ratchet (2.0× ATR from peak)
+          Tier 4 (R >= 3.50): Climax compression (1.5× ATR from peak)
 
         Hold-time theta compression (options decay):
           Multiplier is reduced by up to 0.25 after 60+ min hold.
@@ -573,55 +577,76 @@ class RiskEngine:
         else:
             theta_compress = 0.25
 
-        # === TIER 0: DEADBAND — R < 1.50 — NO TRAILING AT ALL ===
-        if r_multiple < 1.5:
+        # Time-of-day multiplier scaling (research: wider pre-10AM, tighter post-14:30)
+        now = datetime.now(IST)
+        hour_min = now.hour * 60 + now.minute
+        if hour_min < 600:  # before 10:00
+            tod_scale = 1.25  # wider trail — morning volatility
+        elif hour_min < 870:  # 10:00-14:30
+            tod_scale = 1.0   # standard
+        elif hour_min < 900:  # 14:30-15:00
+            tod_scale = 0.75  # tighter — approaching close
+        else:  # after 15:00
+            tod_scale = 0.50  # very tight — final minutes
+
+        # VIX scaling: widen multiplier when VIX > 18 (research: +25-100%)
+        vix_scale = 1.0
+        if india_vix > 25:
+            vix_scale = 2.0
+        elif india_vix > 20:
+            vix_scale = 1.5
+        elif india_vix > 18:
+            vix_scale = 1.25
+
+        # === TIER 0: DEADBAND — R < 0.50 — NO TRAILING AT ALL ===
+        if r_multiple < 0.5:
             candidate = sl  # keep initial SL untouched
-            detail = f"DEADBAND (R={r_multiple:.2f}<1.50): hold initial SL={sl:.2f}"
+            detail = f"DEADBAND (R={r_multiple:.2f}<0.50): hold initial SL={sl:.2f}"
             tier = "TIER_0_DEADBAND"
 
-        # === TIER 1: BREAKEVEN LOCK — 1.50 <= R < 2.50 ===
-        elif r_multiple < 2.5:
+        # === TIER 1: BREAKEVEN LOCK — 0.50 <= R < 1.00 ===
+        elif r_multiple < 1.0:
             if is_long:
                 be_stop = entry_price + breakeven_buffer
             else:
                 be_stop = entry_price - breakeven_buffer
-            mult = max(0.90, 3.5 - theta_compress)
+            mult = max(0.90, 3.5 * tod_scale * vix_scale - theta_compress)
             if is_long:
                 chand_stop = peak - (mult * atr)
             else:
                 chand_stop = peak + (mult * atr)
             candidate = max(be_stop, chand_stop) if is_long else min(be_stop, chand_stop)
-            detail = f"BREAKEVEN_LOCK (R={r_multiple:.2f}): be={be_stop:.2f} chand={chand_stop:.2f} mult={mult:.1f}"
+            detail = f"BREAKEVEN_LOCK (R={r_multiple:.2f}): be={be_stop:.2f} chand={chand_stop:.2f} mult={mult:.1f} tod={tod_scale} vix={vix_scale}"
             tier = "TIER_1_BREAKEVEN"
 
-        # === TIER 2: STANDARD CHANDELIER — 2.50 <= R < 3.50 ===
-        elif r_multiple < 3.5:
-            mult = max(0.90, 3.0 - theta_compress)
+        # === TIER 2: STANDARD CHANDELIER — 1.00 <= R < 2.00 ===
+        elif r_multiple < 2.0:
+            mult = max(0.90, 2.5 * tod_scale * vix_scale - theta_compress)
             if is_long:
                 candidate = peak - (mult * atr)
             else:
                 candidate = peak + (mult * atr)
-            detail = f"STANDARD_CHANDELIER (R={r_multiple:.2f}): peak={peak:.2f} mult={mult:.1f}"
+            detail = f"STANDARD_CHANDELIER (R={r_multiple:.2f}): peak={peak:.2f} mult={mult:.1f} tod={tod_scale} vix={vix_scale}"
             tier = "TIER_2_STANDARD"
 
-        # === TIER 3: MOMENTUM RATCHET — 3.50 <= R < 5.00 ===
-        elif r_multiple < 5.0:
-            mult = max(0.90, 2.2 - theta_compress)
+        # === TIER 3: MOMENTUM RATCHET — 2.00 <= R < 3.50 ===
+        elif r_multiple < 3.5:
+            mult = max(0.90, 2.0 * tod_scale * vix_scale - theta_compress)
             if is_long:
                 candidate = peak - (mult * atr)
             else:
                 candidate = peak + (mult * atr)
-            detail = f"MOMENTUM_RATCHET (R={r_multiple:.2f}): peak={peak:.2f} mult={mult:.1f}"
+            detail = f"MOMENTUM_RATCHET (R={r_multiple:.2f}): peak={peak:.2f} mult={mult:.1f} tod={tod_scale} vix={vix_scale}"
             tier = "TIER_3_MOMENTUM"
 
-        # === TIER 4: CLIMAX COMPRESSION — R >= 5.00 ===
+        # === TIER 4: CLIMAX COMPRESSION — R >= 3.50 ===
         else:
-            mult = max(0.90, 1.5 - theta_compress * 0.5)
+            mult = max(0.90, 1.5 * tod_scale * vix_scale - theta_compress * 0.5)
             if is_long:
                 candidate = peak - (mult * atr)
             else:
                 candidate = peak + (mult * atr)
-            detail = f"CLIMAX_RATCHET (R={r_multiple:.2f}): peak={peak:.2f} mult={mult:.1f}"
+            detail = f"CLIMAX_RATCHET (R={r_multiple:.2f}): peak={peak:.2f} mult={mult:.1f} tod={tod_scale} vix={vix_scale}"
             tier = "TIER_4_CLIMAX"
 
         # Monotonic ratchet: SL can never move backwards
@@ -641,7 +666,7 @@ class RiskEngine:
         if _is_valid_price(sl):
             stop_hit = (current_price <= sl) if is_long else (current_price >= sl)
 
-        return {"sl": sl, "peak": peak, "trail_armed": r_multiple >= 1.5,
+        return {"sl": sl, "peak": peak, "trail_armed": r_multiple >= 0.5,
                 "stop_hit": stop_hit, "detail": detail,
                 "r_multiple": round(r_multiple, 2), "tier": tier}
 
@@ -723,6 +748,87 @@ class RiskEngine:
             "underlying_peak": u_peak,
             "domain": "",
         }
+
+    def dynamic_position_multiplier(
+        self,
+        current_equity: float,
+        peak_equity: float,
+        rolling_win_rate: float,
+        rolling_sample: int,
+        consecutive_losses: int,
+    ) -> float:
+        """3-factor dynamic position sizing multiplier (0.0-1.0).
+
+        Factor 1: Drawdown depth — continuous scaling from peak equity.
+        Factor 2: Rolling win rate — degrades below 50%.
+        Factor 3: Consecutive loss dampener — hard brake at 5+.
+
+        Returns min of all 3 factors. For 1-lot accounts this becomes
+        binary (trade / skip) since fractional lots don't exist.
+        """
+        # Factor 1: Drawdown
+        if peak_equity <= 0:
+            dd_mult = 1.0
+        else:
+            dd_pct = (peak_equity - current_equity) / peak_equity
+            if dd_pct >= 0.15:
+                dd_mult = 0.0
+            elif dd_pct >= 0.10:
+                dd_mult = 0.25
+            elif dd_pct >= 0.05:
+                dd_mult = 0.50
+            elif dd_pct >= 0.02:
+                dd_mult = 0.75
+            else:
+                dd_mult = 1.0
+
+        # Factor 2: Rolling win rate (need ≥10 trades for signal)
+        if rolling_sample >= 10:
+            if rolling_win_rate < 0.35:
+                wr_mult = 0.0
+            elif rolling_win_rate < 0.40:
+                wr_mult = 0.25
+            elif rolling_win_rate < 0.45:
+                wr_mult = 0.50
+            elif rolling_win_rate < 0.50:
+                wr_mult = 0.75
+            else:
+                wr_mult = 1.0
+        else:
+            wr_mult = 0.75  # insufficient data → conservative
+
+        # Factor 3: Consecutive loss dampener
+        if consecutive_losses >= 5:
+            streak_mult = 0.0
+        elif consecutive_losses >= 4:
+            streak_mult = 0.25
+        elif consecutive_losses >= 3:
+            streak_mult = 0.50
+        else:
+            streak_mult = 1.0
+
+        result = min(dd_mult, wr_mult, streak_mult)
+        if result < 1.0:
+            log.info(
+                "DYN_SIZE: dd=%.2f(%.1f%%) wr=%.2f(%.0f%%/%d) streak=%.2f(%d) → %.2f",
+                dd_mult, (peak_equity - current_equity) / max(peak_equity, 1) * 100,
+                wr_mult, rolling_win_rate * 100, rolling_sample,
+                streak_mult, consecutive_losses, result,
+            )
+        return result
+
+    @staticmethod
+    def vix_position_multiplier(india_vix: float) -> float:
+        """VIX-based position scaling (research: hybrid Kelly×VIX)."""
+        if india_vix <= 0:
+            return 1.0
+        if india_vix < 13:
+            return 1.0
+        if india_vix < 17:
+            return 0.75
+        if india_vix < 22:
+            return 0.50
+        return 0.25
 
     def reset_daily(self) -> None:
         self._weekly_pnl += self.pm.daily_pnl

@@ -98,16 +98,17 @@ def generate_daily_report(closed_trades, signals_log: list[dict],
 
     lines.append(f"  TOTAL P&L (paper): ₹{realised_pnl:,.2f}")
 
+    from core.analytics import compute_transaction_costs
     n_trades = sum(c["trades"] for c in categories.values())
     n_spread = sum(1 for t in closed_trades if getattr(t, "is_spread", False))
     n_legs = n_trades + n_spread
-    est_stt = abs(realised_pnl) * 0.0015 if realised_pnl < 0 else sum(
-        getattr(t, "entry_price", 0) * getattr(t, "quantity", 0) * 0.0015
-        for t in closed_trades
-    )
-    est_brokerage = n_legs * 40
-    est_slippage = abs(realised_pnl) * 0.03
-    est_charges = est_stt + est_brokerage + est_slippage
+    est_charges = 0.0
+    for t in closed_trades:
+        premium = getattr(t, "entry_price", 100)
+        qty = getattr(t, "quantity", 65)
+        legs = 2 if getattr(t, "is_spread", False) else 1
+        cost = compute_transaction_costs(premium, qty, is_sell=True, n_legs=legs)
+        est_charges += cost["total"]
     est_real_pnl = realised_pnl - est_charges
     haircut_pnl = realised_pnl * 0.45
 
@@ -129,15 +130,15 @@ def save_daily_report(report: str, closed_trades, signals_log: list[dict]):
     report_file.write_text(report)
 
     total_pnl = sum(t.pnl for t in closed_trades)
+    from core.analytics import compute_transaction_costs
     n_trades = len(closed_trades)
-    n_spread = sum(1 for t in closed_trades if getattr(t, "is_spread", False))
-    est_stt = sum(
-        getattr(t, "entry_price", 0) * getattr(t, "quantity", 0) * 0.0015
-        for t in closed_trades
-    )
-    est_brokerage = (n_trades + n_spread) * 40
-    est_slippage = abs(total_pnl) * 0.03
-    est_charges = est_stt + est_brokerage + est_slippage
+    est_charges = 0.0
+    for t in closed_trades:
+        premium = getattr(t, "entry_price", 100)
+        qty = getattr(t, "quantity", 65)
+        legs = 2 if getattr(t, "is_spread", False) else 1
+        cost = compute_transaction_costs(premium, qty, is_sell=True, n_legs=legs)
+        est_charges += cost["total"]
     data = {
         "date": today,
         "categories": {},

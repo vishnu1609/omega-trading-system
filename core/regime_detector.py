@@ -311,7 +311,7 @@ class RegimeDetector:
 
     def __init__(self):
         self._hmm = SimpleHMM()
-        self._bocpd = BOCPD(hazard_lambda=200.0)
+        self._bocpd = BOCPD(hazard_lambda=75.0)
         self._ker = KaufmanER(period=20)
         self._prev_closes: list[float] = []
         self._prev_volumes: list[float] = []

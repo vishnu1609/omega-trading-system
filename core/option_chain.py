@@ -646,3 +646,63 @@ class OptionChainResolver:
             lot_size=lot_size,
             trade_symbol=trade_sym,
         )
+
+    def compute_pcr(self, underlying: str, expiry: str) -> float:
+        """Put-Call Ratio from OI across the chain. Returns 0.0 on failure."""
+        chain_data = self.fetch_chain(underlying, expiry)
+        if not chain_data:
+            return 0.0
+        inner = chain_data.get("data", chain_data)
+        oc = inner.get("oc", {})
+        total_put_oi = 0
+        total_call_oi = 0
+        for _strike_str, sides in oc.items():
+            ce = sides.get("ce", {})
+            pe = sides.get("pe", {})
+            total_call_oi += int(ce.get("oi", 0))
+            total_put_oi += int(pe.get("oi", 0))
+        if total_call_oi <= 0:
+            return 0.0
+        pcr = round(total_put_oi / total_call_oi, 3)
+        log.info("PCR(%s): put_oi=%s call_oi=%s → %.3f",
+                 underlying, f"{total_put_oi:,}", f"{total_call_oi:,}", pcr)
+        return pcr
+
+    def compute_max_pain(self, underlying: str, expiry: str,
+                         lot_size: int = 1) -> int:
+        """Max pain strike — the strike where total OI × intrinsic value
+        pain is minimized for option writers. Returns 0 on failure."""
+        chain_data = self.fetch_chain(underlying, expiry)
+        if not chain_data:
+            return 0
+        inner = chain_data.get("data", chain_data)
+        oc = inner.get("oc", {})
+        strikes: list[int] = []
+        call_oi: dict[int, int] = {}
+        put_oi: dict[int, int] = {}
+        for strike_str, sides in oc.items():
+            try:
+                s = int(float(strike_str))
+            except (ValueError, TypeError):
+                continue
+            strikes.append(s)
+            call_oi[s] = int(sides.get("ce", {}).get("oi", 0))
+            put_oi[s] = int(sides.get("pe", {}).get("oi", 0))
+        if not strikes:
+            return 0
+        strikes.sort()
+        min_pain = float("inf")
+        max_pain_strike = strikes[len(strikes) // 2]
+        for settle in strikes:
+            pain = 0
+            for s in strikes:
+                if call_oi.get(s, 0) > 0 and settle > s:
+                    pain += (settle - s) * call_oi[s] * lot_size
+                if put_oi.get(s, 0) > 0 and settle < s:
+                    pain += (s - settle) * put_oi[s] * lot_size
+            if pain < min_pain:
+                min_pain = pain
+                max_pain_strike = settle
+        log.info("MAX_PAIN(%s): %d (pain=₹%s across %d strikes)",
+                 underlying, max_pain_strike, f"{min_pain:,.0f}", len(strikes))
+        return max_pain_strike
