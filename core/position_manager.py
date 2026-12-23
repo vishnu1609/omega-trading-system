@@ -73,6 +73,9 @@ class Position:
     underlying_entry_price: float = 0.0
     underlying_peak_price: float = 0.0
     asset_type: str = "options"  # options | equity | stock_options
+    straddle_pair_sid: str = ""
+    straddle_total_credit: float = 0.0
+    straddle_tp_target: float = 0.0
 
     @property
     def is_long(self) -> bool:
@@ -250,6 +253,9 @@ class PositionManager:
                 trades.append(trade)
         return trades
 
+    def get_position(self, security_id: str) -> Position | None:
+        return self._open.get(security_id)
+
     def get_position_by_symbol(self, symbol_fragment: str) -> Position | None:
         for pos in self._open.values():
             if symbol_fragment in pos.symbol:
@@ -298,6 +304,9 @@ class PositionManager:
                     "underlying_entry_price": p.underlying_entry_price,
                     "underlying_peak_price": p.underlying_peak_price,
                     "asset_type": p.asset_type,
+                    "straddle_pair_sid": p.straddle_pair_sid,
+                    "straddle_total_credit": p.straddle_total_credit,
+                    "straddle_tp_target": p.straddle_tp_target,
                     } for sid, p in self._open.items()
                 },
                 "closed_count": len(self._closed),
@@ -357,6 +366,9 @@ class PositionManager:
                     underlying_entry_price=data.get("underlying_entry_price", 0.0),
                     underlying_peak_price=data.get("underlying_peak_price", 0.0),
                     asset_type=data.get("asset_type", "options"),
+                    straddle_pair_sid=data.get("straddle_pair_sid", ""),
+                    straddle_total_credit=data.get("straddle_total_credit", 0.0),
+                    straddle_tp_target=data.get("straddle_tp_target", 0.0),
                 )
                 self._open[sid] = pos
                 loaded += 1

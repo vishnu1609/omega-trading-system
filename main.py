@@ -464,8 +464,6 @@ def main() -> None:
     def _broker_heartbeat():
         import os, requests as _req
         fail_count = 0
-        _last_renew = 0
-        RENEW_INTERVAL = 3600 * 6
         while not shutdown_event.is_set():
             try:
                 broker.get_available_margin()
@@ -513,24 +511,6 @@ def main() -> None:
                         f"Broker API unreachable {fail_count}x — open positions at risk"))
                     fail_count = 0
 
-            now_ts = time.time()
-            if now_ts - _last_renew > RENEW_INTERVAL:
-                _last_renew = now_ts
-                try:
-                    token = os.environ.get("DHAN_ACCESS_TOKEN", "")
-                    cid = os.environ.get("DHAN_CLIENT_ID", "")
-                    resp = _req.get("https://api.dhan.co/v2/RenewToken",
-                                    headers={"access-token": token, "client-id": cid},
-                                    timeout=10)
-                    if resp.status_code == 200:
-                        new_token = resp.json().get("access_token", "")
-                        if new_token:
-                            os.environ["DHAN_ACCESS_TOKEN"] = new_token
-                            option_chain.update_token(new_token)
-                            log.info("Proactive token renewal succeeded")
-                except Exception:
-                    pass
-
             shutdown_event.wait(timeout=30)
 
     heartbeat_thread = threading.Thread(target=_broker_heartbeat, daemon=True)
@@ -566,6 +546,7 @@ def main() -> None:
                     sig_gen._trade_dir.clear()
                 signals_log.clear()
                 _last_trading_date = today
+                _sessions_ended = False
 
             while not signal_queue.empty():
                 try:

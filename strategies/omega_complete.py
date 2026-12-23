@@ -1439,6 +1439,7 @@ class OmegaStrategy:
                 security_id=sell_contract.security_id,
                 exchange_segment=sell_contract.exchange_segment,
                 side="EXIT", quantity=quantity, price=0,
+                tag=f"{sell_signal.tag}_unwind",
             )
             self.om.place_exit(unwind, "SHORT")
             return
@@ -1607,6 +1608,11 @@ class OmegaStrategy:
         symbol = payload["symbol"]
         cfg = STRADDLE_CONFIG
 
+        if self.mode != "paper":
+            log.warning("STRADDLE BLOCKED: naked short straddles are paper-only")
+            self._record_signal_audit(payload, "BLOCKED_STRADDLE_LIVE", "Paper-only strategy")
+            return
+
         inst_name = self._resolve_instrument(symbol)
         if not inst_name:
             log.warning("STRADDLE: unknown instrument %s", symbol)
@@ -1617,7 +1623,7 @@ class OmegaStrategy:
         quantity = lot_size  # 1 lot for straddles — naked sell risk
 
         # VIX gate
-        india_vix = payload.get("india_vix", 0) or getattr(self, "_last_vix", 0)
+        india_vix = payload.get("india_vix", 0) or self._day_context.get("vix", {}).get("vix", 0)
         if india_vix < cfg["vix_min"] or india_vix > cfg["vix_max"]:
             log.info("STRADDLE BLOCKED: VIX=%.1f outside [%.0f-%.0f] band",
                      india_vix, cfg["vix_min"], cfg["vix_max"])
@@ -1634,17 +1640,18 @@ class OmegaStrategy:
             return
 
         # Max concurrent straddles
-        straddle_count = sum(1 for p in self.pm.open_positions
-                             if p.strategy == "omega_straddle")
+        straddle_count = len({
+            frozenset((p.security_id, p.straddle_pair_sid))
+            for p in self.pm.open_positions if p.strategy == "omega_straddle"})
         if straddle_count >= cfg["max_concurrent"]:
             log.info("STRADDLE BLOCKED: %d/%d concurrent straddles",
                      straddle_count, cfg["max_concurrent"])
             return
 
         # Regime gate: only in choppy/sideways
-        regime = payload.get("regime", "unknown")
-        if regime not in ("choppy", "range_bound", "sideways", "low_vol", "unknown"):
-            log.info("STRADDLE BLOCKED: regime=%s, need choppy/range", regime)
+        regime = payload.get("volatility_regime")
+        if regime != "CHOPPY":
+            log.info("STRADDLE BLOCKED: regime=%s, need CHOPPY", regime)
             self._record_signal_audit(payload, "BLOCKED_STRADDLE_REGIME",
                                       f"regime={regime}")
             return
@@ -1671,6 +1678,10 @@ class OmegaStrategy:
                         inst_name, atm_strike)
             return
 
+        if any(self.pm.get_position(c.security_id) for c in (ce_contract, pe_contract)):
+            log.info("STRADDLE BLOCKED: already holding %s ATM contracts", inst_name)
+            return
+
         combined_premium = ce_contract.mid_price + pe_contract.mid_price
         if combined_premium < cfg["min_premium"]:
             log.info("STRADDLE BLOCKED: combined premium ₹%.2f < ₹%.2f min",
@@ -1679,13 +1690,16 @@ class OmegaStrategy:
 
         # Guardrails
         if self.guardrails:
-            max_straddle_loss = combined_premium * quantity * 0.5
-            if hasattr(self.guardrails, 'check_spread_risk'):
-                risk_check = self.guardrails.check_spread_risk(
-                    combined_premium * 0.5, quantity, lot_size)
-                if not risk_check:
-                    log.warning("STRADDLE BLOCKED by guardrail: %s", risk_check.reason)
-                    return
+            risk_check = self.guardrails.check_spread_risk(
+                combined_premium * cfg["sl_pct"] / 100, quantity, lot_size)
+            if not risk_check:
+                log.warning("STRADDLE BLOCKED by guardrail: %s", risk_check.reason)
+                return
+
+        if self.wallet and self.wallet.available < combined_premium * quantity:
+            log.warning("STRADDLE BLOCKED: need ₹%.2f, wallet has ₹%.2f",
+                        combined_premium * quantity, self.wallet.available)
+            return
 
         # Place CE sell leg
         ce_signal = Signal(
@@ -1716,6 +1730,7 @@ class OmegaStrategy:
                 security_id=ce_contract.security_id,
                 exchange_segment=ce_contract.exchange_segment,
                 side="EXIT", quantity=quantity, price=0,
+                tag=f"{ce_signal.tag}_unwind",
             )
             self.om.place_exit(unwind, "SHORT")
             return
@@ -1789,10 +1804,13 @@ class OmegaStrategy:
 
         self.re.record_trade_taken()
 
-        if self.wallet:
-            straddle_margin = total_credit * quantity * 0.5
-            self.wallet.deduct_spread_margin(straddle_margin / quantity, quantity,
-                                              ce_contract.trade_symbol)
+        # _exit_position releases entry_price * quantity per leg, so lock the same amounts
+        for leg in (ce_pos, pe_pos):
+            leg_margin = leg.entry_price * leg.quantity
+            if self.wallet:
+                self.wallet.deduct_margin(leg_margin, leg.symbol)
+            if self.guardrails:
+                self.guardrails.record_allocation(leg.symbol, leg_margin)
 
         log.info("STRADDLE OPENED: SELL %s @ ₹%.2f + SELL %s @ ₹%.2f | "
                  "credit=₹%.2f, SL=50%% per leg, qty=%d, VIX=%.1f",
@@ -1833,6 +1851,9 @@ class OmegaStrategy:
         now = datetime.now(IST)
         self._pos_snap_counter = getattr(self, '_pos_snap_counter', 0) + 1
         for pos in self.pm.open_positions:
+            # A straddle target closes both legs at once; skip the one already closed
+            if self.pm.get_position(pos.security_id) is not pos:
+                continue
             try:
                 ltp = 0.0
                 _pos_asset = getattr(pos, 'asset_type', 'options')
@@ -1885,7 +1906,7 @@ class OmegaStrategy:
                     pass
 
             # --- STRADDLE MONITORING: per-leg 50% SL + combined TP ---
-            if pos.strategy == "omega_straddle" and hasattr(pos, 'straddle_pair_sid'):
+            if pos.strategy == "omega_straddle":
                 pair_sid = pos.straddle_pair_sid
                 pair_pos = self.pm.get_position(pair_sid) if pair_sid else None
 
