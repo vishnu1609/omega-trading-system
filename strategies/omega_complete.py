@@ -335,6 +335,13 @@ class OmegaStrategy:
         self._record_signal_audit(payload, "EXECUTED", trade_symbol=trade_symbol)
         for pos in positions:
             pos.ml_signal_id = payload.get("ml_signal_id") or 0
+        muse = getattr(self, "muse", None)
+        if muse:  # the trade is already open; Muse only leaves an opinion on it
+            try:
+                inst = self._resolve_instrument(payload["symbol"]) or payload["symbol"]
+                muse.review(payload.get("ml_signal_id"), payload, [c.close for c in self._ml_candles(inst)])
+            except Exception as e:
+                log.warning("Muse review not started: %s", e)
 
     @staticmethod
     def _entry_context(payload: dict) -> dict:

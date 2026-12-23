@@ -316,6 +316,13 @@ def main() -> None:
     strategy.live_feed = live_feed
     strategy.sig_gen = None
     strategy.equity_broker = groww_broker
+    muse_cfg = settings.get("muse", {})
+    if muse_cfg.get("enabled") and strategy.ml_engine:
+        from ml.muse import MuseAdvisor
+        strategy.muse = MuseAdvisor(
+            strategy.ml_engine.buffer, api_key=resolve_env(muse_cfg.get("api_key", "")),
+            model=muse_cfg.get("model", "muse-spark-1.3"),
+            max_calls_per_day=muse_cfg.get("max_calls_per_day", 40))
 
     register_bot(strategy=strategy, pm=pm, broker=broker, om=om, wallet=wallet, guardrails=guardrails, live_feed=live_feed, option_chain=option_chain)
 

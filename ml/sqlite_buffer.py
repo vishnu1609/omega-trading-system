@@ -89,9 +89,11 @@ class MLBuffer:
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
         columns = {r[1] for r in self._conn.execute("PRAGMA table_info(signals)")}
-        for name in ("p_win", "ml_approved"):  # the model's advice when the signal fired
+        # Advice given when the signal fired: our own model's, then Muse's
+        for name, kind in (("p_win", "REAL"), ("ml_approved", "REAL"),
+                           ("muse_p_win", "REAL"), ("muse_approved", "REAL"), ("muse_reason", "TEXT")):
             if name not in columns:
-                self._conn.execute(f"ALTER TABLE signals ADD COLUMN {name} REAL")
+                self._conn.execute(f"ALTER TABLE signals ADD COLUMN {name} {kind}")
         self._conn.commit()
 
     def get_meta(self, key: str, default=None):
@@ -245,12 +247,30 @@ class MLBuffer:
                  "real": r[6] == "EXECUTED"}
                 for r in reversed(rows) if side_direction(r[1])]
 
-    def shadow_stats(self) -> dict:
-        """How the model's advice compares with results on trades taken since."""
+    def log_muse(self, signal_id: int, approved: bool, p_win: float, reason: str) -> None:
+        """Save Muse's opinion. Runs on its own thread, so it uses its own connection."""
+        conn = sqlite3.connect(str(self._db_path), timeout=10)
+        try:
+            with conn:
+                conn.execute("UPDATE signals SET muse_approved=?, muse_p_win=?, muse_reason=? WHERE id=?",
+                             (int(approved), p_win, reason, signal_id))
+        finally:
+            conn.close()
+
+    def last_muse(self) -> dict | None:
+        row = self._conn.execute(
+            """SELECT timestamp, symbol, side, muse_approved, muse_p_win, muse_reason FROM signals
+               WHERE muse_approved IS NOT NULL ORDER BY id DESC LIMIT 1""").fetchone()
+        return row and {"time": row[0], "symbol": row[1], "side": row[2], "take": bool(row[3]),
+                        "p_win": row[4], "reason": row[5]}
+
+    def shadow_stats(self, column: str = "ml_approved") -> dict:
+        """How a model's advice compares with results on trades taken since."""
+        assert column in ("ml_approved", "muse_approved")
         rows = self._conn.execute(
-            """SELECT ml_approved, COUNT(*), SUM(outcome = 'WIN'), SUM(pnl) FROM signals
-               WHERE status = 'EXECUTED' AND outcome IN ('WIN', 'LOSS') AND ml_approved IS NOT NULL
-               GROUP BY ml_approved""").fetchall()
+            f"""SELECT {column}, COUNT(*), SUM(outcome = 'WIN'), SUM(pnl) FROM signals
+               WHERE status = 'EXECUTED' AND outcome IN ('WIN', 'LOSS') AND {column} IS NOT NULL
+               GROUP BY {column}""").fetchall()
         groups = {bool(r[0]): {"trades": r[1], "wins": r[2], "pnl": round(r[3], 2)} for r in rows}
         empty = {"trades": 0, "wins": 0, "pnl": 0}
         return {"approved": groups.get(True, empty), "advised_skip": groups.get(False, empty)}

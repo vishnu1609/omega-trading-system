@@ -122,7 +122,8 @@ def _get_ml_info() -> dict:
     if not strategy or not hasattr(strategy, "ml_engine") or not strategy.ml_engine:
         return {}
     try:
-        return strategy.ml_engine.get_model_stats()
+        muse = getattr(strategy, "muse", None)
+        return {**strategy.ml_engine.get_model_stats(), "muse": muse.status() if muse else None}
     except Exception:
         return {}
 
