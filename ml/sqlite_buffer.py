@@ -17,6 +17,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from ml.features import FEATURE_NAMES, side_direction
+
 log = logging.getLogger(__name__)
 
 DB_DIR = Path(__file__).parent.parent / "data" / "ml"
@@ -84,7 +86,20 @@ class MLBuffer:
             CREATE INDEX IF NOT EXISTS idx_signals_status ON signals(status);
             CREATE INDEX IF NOT EXISTS idx_signals_outcome ON signals(outcome);
             CREATE INDEX IF NOT EXISTS idx_trades_ts ON trades(timestamp);
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
+        columns = {r[1] for r in self._conn.execute("PRAGMA table_info(signals)")}
+        for name in ("p_win", "ml_approved"):  # the model's advice when the signal fired
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE signals ADD COLUMN {name} REAL")
+        self._conn.commit()
+
+    def get_meta(self, key: str, default=None):
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def set_meta(self, key: str, value) -> None:
+        self._conn.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, json.dumps(value)))
         self._conn.commit()
 
     def log_signal(
@@ -103,19 +118,23 @@ class MLBuffer:
         atr_pct: float = 0,
         bb_position: float = 0.5,
         volume_ratio: float = 1.0,
+        p_win: float | None = None,
+        ml_approved: bool | None = None,
+        timestamp: float | None = None,
     ) -> int:
         cur = self._conn.execute(
             """INSERT INTO signals
                (timestamp, symbol, side, score, confidence, regime, status,
                 features, feature_names, adx, rsi, choppiness, atr_pct,
-                bb_position, volume_ratio, outcome)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                bb_position, volume_ratio, outcome, p_win, ml_approved)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                time.time(), symbol, side, score, confidence, regime, status,
+                timestamp or time.time(), symbol, side, score, confidence, regime, status,
                 json.dumps(features) if features else None,
                 json.dumps(feature_names) if feature_names else None,
                 adx, rsi, choppiness, atr_pct, bb_position, volume_ratio,
                 "PENDING" if status == "EXECUTED" else None,
+                p_win, None if ml_approved is None else int(ml_approved),
             ),
         )
         self._conn.commit()
@@ -129,13 +148,14 @@ class MLBuffer:
         regime: str,
         features: list[float] | None = None,
         signal_id: int | None = None,
+        timestamp: float | None = None,
     ) -> int:
         cur = self._conn.execute(
             """INSERT INTO trades
                (signal_id, timestamp, symbol, direction, entry_price, regime, features)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
-                signal_id, time.time(), symbol, direction, entry_price,
+                signal_id, timestamp or time.time(), symbol, direction, entry_price,
                 regime, json.dumps(features) if features else None,
             ),
         )
@@ -164,97 +184,94 @@ class MLBuffer:
             "SELECT signal_id FROM trades WHERE id=?", (trade_id,)
         ).fetchone()
         if row and row[0]:
-            outcome = "WIN" if is_win else "LOSS"
+            # A straddle has one signal and two legs, so judge it on their total
+            pnl, r_multiple = self._conn.execute(
+                "SELECT SUM(pnl), AVG(r_multiple) FROM trades WHERE signal_id=? AND exit_reason IS NOT NULL",
+                (row[0],)).fetchone()
+            outcome = "WIN" if pnl > 0 else "LOSS"
             self._conn.execute(
                 "UPDATE signals SET outcome=?, pnl=?, r_multiple=?, exit_reason=?, hold_seconds=? WHERE id=?",
                 (outcome, pnl, r_multiple, exit_reason, hold_seconds, row[0]),
             )
         self._conn.commit()
 
-    def log_counterfactual(
-        self,
-        signal_id: int,
-        would_have_won: bool,
-        counterfactual_pnl: float = 0,
-        counterfactual_r: float = 0,
-    ) -> None:
-        """Update a blocked signal with what WOULD have happened."""
-        outcome = "COUNTERFACTUAL_WIN" if would_have_won else "COUNTERFACTUAL_LOSS"
+    def log_counterfactual(self, signal_id: int, would_have_won: bool, r_multiple: float) -> None:
+        """Label a skipped signal with what the index did next."""
         self._conn.execute(
-            "UPDATE signals SET outcome=?, pnl=?, r_multiple=? WHERE id=?",
-            (outcome, counterfactual_pnl, counterfactual_r, signal_id),
-        )
+            "UPDATE signals SET outcome=?, pnl=0, r_multiple=?, exit_reason='INDEX_MOVE' WHERE id=?",
+            ("COUNTERFACTUAL_WIN" if would_have_won else "COUNTERFACTUAL_LOSS",
+             r_multiple, signal_id))
         self._conn.commit()
 
-    def get_training_data(self, min_samples: int = 15, include_counterfactual: bool = True) -> tuple[list[list[float]], list[int]]:
-        """Get feature vectors and labels for model training.
+    def signal_features(self, signal_id: int | None) -> list[float] | None:
+        row = self._conn.execute(
+            "SELECT features FROM signals WHERE id=?", (signal_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
 
-        Returns (X, y) where y=1 for WIN, y=0 for LOSS.
-        Includes counterfactual outcomes if enabled (fixes selective-label bias).
+    def get_unlabelled_signals(self) -> list[dict]:
+        """Skipped option buys with no price-based label.
+
+        Labels without INDEX_MOVE were guessed from the score by older versions,
+        so they count as unlabelled.
         """
-        outcomes = ["WIN", "LOSS"]
-        if include_counterfactual:
-            outcomes.extend(["COUNTERFACTUAL_WIN", "COUNTERFACTUAL_LOSS"])
-
-        placeholders = ",".join("?" * len(outcomes))
         rows = self._conn.execute(
-            f"""SELECT features, outcome FROM signals
-                WHERE features IS NOT NULL AND outcome IN ({placeholders})
-                ORDER BY timestamp DESC LIMIT 500""",
-            outcomes,
-        ).fetchall()
+            """SELECT id, symbol, side, timestamp, features, feature_names FROM signals
+               WHERE status != 'EXECUTED' AND side LIKE 'BUY%' AND features IS NOT NULL
+               AND exit_reason IS NOT 'INDEX_MOVE'
+               ORDER BY timestamp DESC LIMIT 500""").fetchall()
+        return [{"id": r[0], "symbol": r[1], "side": r[2], "timestamp": r[3],
+                 "features": self._feature_dict(r[4], r[5])} for r in rows]
 
-        if len(rows) < min_samples:
-            return [], []
+    @staticmethod
+    def _feature_dict(features: str, names: str | None) -> dict[str, float]:
+        return dict(zip(json.loads(names) if names else FEATURE_NAMES, json.loads(features)))
 
-        X, y = [], []
-        for feat_json, outcome in rows:
-            try:
-                feats = json.loads(feat_json)
-                if feats and len(feats) > 0:
-                    X.append(feats)
-                    y.append(1 if outcome in ("WIN", "COUNTERFACTUAL_WIN") else 0)
-            except (json.JSONDecodeError, TypeError):
-                continue
+    def training_rows(self) -> list[dict]:
+        """Labelled signals, oldest first.
 
-        return X, y
+        Real trades closed within a minute are left out: they were shut by an
+        entry-time rule, so the result says nothing about the signal.
+        """
+        rows = self._conn.execute(
+            """SELECT timestamp, side, features, feature_names, outcome, hold_seconds, status
+               FROM signals
+               WHERE features IS NOT NULL AND (
+                 (status = 'EXECUTED' AND outcome IN ('WIN', 'LOSS') AND hold_seconds >= 60)
+                 OR (exit_reason = 'INDEX_MOVE' AND outcome LIKE 'COUNTERFACTUAL%'))
+               ORDER BY timestamp DESC LIMIT 3000""").fetchall()
+        return [{"start": r[0], "end": r[0] + max(r[5] or 0, 2700), "side": r[1],
+                 "features": self._feature_dict(r[2], r[3]),
+                 "won": int(r[4] in ("WIN", "COUNTERFACTUAL_WIN")),
+                 "real": r[6] == "EXECUTED"}
+                for r in reversed(rows) if side_direction(r[1])]
 
-    def get_trade_stats(self) -> dict:
+    def shadow_stats(self) -> dict:
+        """How the model's advice compares with results on trades taken since."""
+        rows = self._conn.execute(
+            """SELECT ml_approved, COUNT(*), SUM(outcome = 'WIN'), SUM(pnl) FROM signals
+               WHERE status = 'EXECUTED' AND outcome IN ('WIN', 'LOSS') AND ml_approved IS NOT NULL
+               GROUP BY ml_approved""").fetchall()
+        groups = {bool(r[0]): {"trades": r[1], "wins": r[2], "pnl": round(r[3], 2)} for r in rows}
+        empty = {"trades": 0, "wins": 0, "pnl": 0}
+        return {"approved": groups.get(True, empty), "advised_skip": groups.get(False, empty)}
+
+    def get_trade_stats(self, direction: str | None = None) -> dict:
         row = self._conn.execute("""
-            SELECT
-                COUNT(*) as total,
-                SUM(CASE WHEN is_win=1 THEN 1 ELSE 0 END) as wins,
-                SUM(CASE WHEN is_win=0 AND exit_price>0 THEN 1 ELSE 0 END) as losses,
-                SUM(pnl) as total_pnl,
-                AVG(CASE WHEN is_win=1 THEN pnl ELSE NULL END) as avg_win,
-                AVG(CASE WHEN is_win=0 AND exit_price>0 THEN pnl ELSE NULL END) as avg_loss
-            FROM trades WHERE exit_price > 0
-        """).fetchone()
+            SELECT COUNT(*), SUM(is_win = 1), SUM(is_win = 0), SUM(pnl),
+                   AVG(CASE WHEN is_win = 1 THEN pnl END),
+                   AVG(CASE WHEN is_win = 0 THEN pnl END)
+            FROM trades WHERE exit_reason IS NOT NULL AND (? IS NULL OR direction = ?)
+        """, (direction, direction)).fetchone()
+        total = row[0] or 0
         return {
-            "total": row[0] or 0,
+            "total": total,
             "wins": row[1] or 0,
             "losses": row[2] or 0,
+            "win_rate": round((row[1] or 0) / total * 100, 1) if total else 0,
             "total_pnl": round(row[3] or 0, 2),
             "avg_win": round(row[4] or 0, 2),
             "avg_loss": round(row[5] or 0, 2),
         }
-
-    def get_pending_counterfactuals(self, max_age_seconds: float = 7200) -> list[dict]:
-        """Get blocked signals that need counterfactual outcome resolution."""
-        cutoff = time.time() - max_age_seconds
-        rows = self._conn.execute(
-            """SELECT id, symbol, side, score, timestamp, features
-               FROM signals
-               WHERE status != 'EXECUTED' AND outcome IS NULL
-               AND timestamp > ? AND features IS NOT NULL
-               ORDER BY timestamp DESC LIMIT 50""",
-            (cutoff,),
-        ).fetchall()
-        return [
-            {"id": r[0], "symbol": r[1], "side": r[2], "score": r[3],
-             "timestamp": r[4], "features": json.loads(r[5]) if r[5] else None}
-            for r in rows
-        ]
 
     def signal_count(self) -> int:
         return self._conn.execute("SELECT COUNT(*) FROM signals").fetchone()[0]
@@ -264,7 +281,7 @@ class MLBuffer:
 
     def recent_win_rate(self, n: int = 30) -> float:
         rows = self._conn.execute(
-            "SELECT is_win FROM trades WHERE exit_price>0 ORDER BY timestamp DESC LIMIT ?",
+            "SELECT is_win FROM trades WHERE exit_reason IS NOT NULL ORDER BY timestamp DESC LIMIT ?",
             (n,),
         ).fetchall()
         if not rows:

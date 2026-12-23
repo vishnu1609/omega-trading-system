@@ -38,7 +38,14 @@ SAVE_BATCH_SIZE = 10          # flush hit-count updates every N evaluations
 EFFECTIVENESS_MIN_TRADES = 15  # min trades after rule creation to judge it
 RULE_MAX_AGE_DAYS = 90        # deactivate stale rules that haven't been re-confirmed
 
-_BASE_SYMBOLS = ["NIFTY", "BANKNIFTY", "SENSEX"]
+_BASE_SYMBOLS = ["BANKNIFTY", "NIFTY", "SENSEX"]  # BANKNIFTY first: it contains NIFTY
+_CONDITION_KEYS = {"symbol", "symbol_contains", "symbol_base", "side", "entry_hour", "entry_day",
+                   "adx_range", "adx_zone", "signal_confidence", "supertrend_dir", "vwap_position",
+                   "volatility_regime", "multi_factor", "strategy", "direction",
+                   "sl_skip_rate_above"}  # the last is only created once the rate is too high
+_KEY_ALIASES = {"index": "symbol_base", "confidence": "signal_confidence", "hour": "entry_hour",
+                "regime": "volatility_regime", "vwap": "vwap_position",
+                "supertrend": "supertrend_dir"}  # names used by the trade review
 _ADX_ZONES = [(15, 20, "flat"), (20, 25, "weak"), (25, 30, "moderate"),
               (30, 40, "strong"), (40, 100, "very_strong")]
 
@@ -72,6 +79,7 @@ class TradeContext:
     strategy: str = "omega_complete"
     volatility_regime: str = "NORMAL"
     id: str = ""
+    quantity: int = 0
 
     def __post_init__(self):
         if not self.id:
@@ -140,6 +148,9 @@ class TradeMemory:
             with open(self._memory_path) as f:
                 data = json.load(f)
             self._trades = [self._parse(TradeContext, d) for d in data.get("trades", [])]
+            for t in self._trades:
+                if not t.quantity:  # older versions left quantity out of R, so it is unknown
+                    t.r_multiple = 0.0
             self._lessons = [self._parse(Lesson, d) for d in data.get("lessons", [])]
             self._adaptive_rules = [self._parse(AdaptiveRule, d) for d in data.get("rules", [])]
         except (json.JSONDecodeError, KeyError) as e:
@@ -245,11 +256,10 @@ class TradeMemory:
         adx_value: float = 0, vwap_position: str = "UNKNOWN",
         supertrend_dir: str = "UNKNOWN", volume_ratio: float = 1.0,
         atr_value: float = 0, strategy: str = "omega_complete",
-        volatility_regime: str = "NORMAL",
+        volatility_regime: str = "NORMAL", quantity: int = 0, r_multiple: float = 0,
     ) -> TradeContext:
-        risk = abs(entry_price - sl_price) if sl_price > 0 else 1
         hold_mins = (exit_time - entry_time).total_seconds() / 60 if exit_time > entry_time else 0
-        pnl_pct = (pnl / entry_price) * 100 if entry_price > 0 else 0
+        pnl_pct = pnl / (entry_price * quantity) * 100 if entry_price > 0 and quantity else 0
         return TradeContext(
             symbol=symbol, direction=direction, option_type=option_type,
             category=_categorize(symbol),
@@ -263,7 +273,8 @@ class TradeMemory:
             supertrend_dir=supertrend_dir, volume_ratio=volume_ratio,
             atr_value=atr_value,
             is_win=pnl > 0,
-            r_multiple=pnl / risk if risk > 0 else 0,
+            r_multiple=r_multiple,
+            quantity=quantity,
             strategy=strategy,
             volatility_regime=volatility_regime,
         )
@@ -311,10 +322,30 @@ class TradeMemory:
         if len(self._trades) < MIN_SAMPLE_SIZE:
             return []
 
+        # Spreads and bought options win for different reasons, so each strategy
+        # is compared with its own win rate and its rules apply only to itself.
         now = datetime.now(IST)
-        baseline_wr = self._weighted_win_rate(self._trades, now)
-        groups = self._group_trades()
+        new_rules: list[AdaptiveRule] = []
+        for strategy in sorted({t.strategy for t in self._trades}):
+            trades = [t for t in self._trades if t.strategy == strategy]
+            if len(trades) < MIN_SAMPLE_SIZE:
+                continue
+            for rule in self._mine_rules(trades, now):
+                rule.condition = {**rule.condition, "strategy": strategy}
+                if strategy != "omega_complete":
+                    rule.id = f"{strategy}:{rule.id}"
+                    rule.pattern = f"{strategy} {rule.pattern}"
+                new_rules.append(rule)
 
+        self._evaluate_effectiveness()
+        self._merge_rules(new_rules)
+        self._save()
+        log.info("Pattern analysis: %d active rules", sum(1 for r in self._adaptive_rules if r.active))
+        return new_rules
+
+    def _mine_rules(self, trades: list[TradeContext], now: datetime) -> list[AdaptiveRule]:
+        baseline_wr = self._weighted_win_rate(trades, now)
+        groups = self._group_trades(trades)
         new_rules: list[AdaptiveRule] = []
 
         min_sizes = {"entry_hour": MIN_HOUR_SAMPLE_SIZE}
@@ -325,7 +356,7 @@ class TradeMemory:
                     continue
                 label = self._pattern_label(dimension, value)
                 rule = self._test_significance(
-                    subset, baseline_wr, now,
+                    subset, baseline_wr, len(trades), now,
                     rule_id=f"{dimension}_{value}",
                     pattern=label,
                     condition={dimension: value},
@@ -333,24 +364,19 @@ class TradeMemory:
                 if rule:
                     new_rules.append(rule)
 
-        new_rules.extend(self._detect_multi_factor(baseline_wr, now))
-        new_rules.extend(self._detect_loss_streaks(baseline_wr, now))
-        new_rules.extend(self._detect_sl_skip_rate(baseline_wr, now))
-
-        self._evaluate_effectiveness()
-        self._merge_rules(new_rules)
-        self._save()
-        log.info("Pattern analysis: %d active rules", sum(1 for r in self._adaptive_rules if r.active))
+        new_rules.extend(self._detect_multi_factor(trades, baseline_wr, now))
+        new_rules.extend(self._detect_loss_streaks(trades, baseline_wr, now))
+        new_rules.extend(self._detect_sl_skip_rate(trades, baseline_wr, now))
         return new_rules
 
-    def _group_trades(self) -> dict[str, dict[Any, list[TradeContext]]]:
+    def _group_trades(self, trades: list[TradeContext]) -> dict[str, dict[Any, list[TradeContext]]]:
         groups: dict[str, dict[Any, list]] = {
             "entry_hour": {}, "entry_day": {}, "symbol_base": {},
             "adx_zone": {}, "signal_confidence": {},
             "supertrend_dir": {}, "vwap_position": {},
-            "volatility_regime": {}, "exit_reason": {},
+            "volatility_regime": {},
         }
-        for t in self._trades:
+        for t in trades:
             groups["entry_hour"].setdefault(t.entry_hour, []).append(t)
             groups["entry_day"].setdefault(t.entry_day, []).append(t)
             base = _extract_base(t.symbol)
@@ -368,13 +394,11 @@ class TradeMemory:
             regime = getattr(t, "volatility_regime", "NORMAL")
             if regime:
                 groups["volatility_regime"].setdefault(regime, []).append(t)
-            if t.exit_reason:
-                groups["exit_reason"].setdefault(t.exit_reason, []).append(t)
         return groups
 
-    def _detect_multi_factor(self, baseline_wr: float, now: datetime) -> list[AdaptiveRule]:
+    def _detect_multi_factor(self, trades: list[TradeContext], baseline_wr: float, now: datetime) -> list[AdaptiveRule]:
         combos: dict[str, list[TradeContext]] = {}
-        for t in self._trades:
+        for t in trades:
             base = _extract_base(t.symbol)
             if base:
                 key = f"{base}_h{t.entry_hour}"
@@ -390,7 +414,7 @@ class TradeMemory:
             if len(subset) < MIN_SAMPLE_SIZE:
                 continue
             rule = self._test_significance(
-                subset, baseline_wr, now,
+                subset, baseline_wr, len(trades), now,
                 rule_id=f"combo_{key}",
                 pattern=f"Multi-factor: {key}",
                 condition={"multi_factor": key},
@@ -399,26 +423,26 @@ class TradeMemory:
                 rules.append(rule)
         return rules
 
-    def _detect_loss_streaks(self, baseline_wr: float, now: datetime) -> list[AdaptiveRule]:
+    def _detect_loss_streaks(self, trades: list[TradeContext], baseline_wr: float, now: datetime) -> list[AdaptiveRule]:
         rules = []
         for base in _BASE_SYMBOLS:
-            subset = [t for t in self._trades if base in t.symbol.upper()]
+            subset = [t for t in trades if _extract_base(t.symbol) == base]
             streak = self._consecutive_losses(subset)
             if streak >= LOSS_STREAK_BAN_THRESHOLD:
                 rules.append(AdaptiveRule(
                     id=f"ban_{base.lower()}", pattern=f"{base}: {streak} consecutive losses — ban",
-                    condition={"symbol_contains": base}, action="BLOCK", score_modifier=-100,
+                    condition={"symbol_base": base}, action="BLOCK", score_modifier=-100,
                     confidence=0.9, sample_size=streak, win_rate=0.0,
                     baseline_win_rate=baseline_wr,
                     created_at=now.isoformat(), last_evaluated=now.isoformat(),
                 ))
         return rules
 
-    def _detect_sl_skip_rate(self, baseline_wr: float, now: datetime) -> list[AdaptiveRule]:
-        skips = [t for t in self._trades if "SKIP" in t.exit_reason]
-        if len(skips) < 3 or not self._trades:
+    def _detect_sl_skip_rate(self, trades: list[TradeContext], baseline_wr: float, now: datetime) -> list[AdaptiveRule]:
+        skips = [t for t in trades if "SKIP" in t.exit_reason]
+        if len(skips) < 3:
             return []
-        rate = len(skips) / len(self._trades)
+        rate = len(skips) / len(trades)
         if rate <= 0.10:
             return []
         return [AdaptiveRule(
@@ -431,12 +455,12 @@ class TradeMemory:
         )]
 
     def _test_significance(
-        self, subset: list[TradeContext], baseline_wr: float,
+        self, subset: list[TradeContext], baseline_wr: float, baseline_n: int,
         now: datetime, rule_id: str, pattern: str, condition: dict,
     ) -> AdaptiveRule | None:
         n = len(subset)
         wr = self._weighted_win_rate(subset, now)
-        z = _z_test_proportions(wr, n, baseline_wr, len(self._trades))
+        z = _z_test_proportions(wr, n, baseline_wr, baseline_n)
 
         if abs(z) < Z_THRESHOLD:
             return None
@@ -464,6 +488,8 @@ class TradeMemory:
         for new in new_rules:
             existing = next((r for r in self._adaptive_rules if r.id == new.id), None)
             if existing:
+                existing.condition = new.condition
+                existing.action = new.action
                 existing.win_rate = new.win_rate
                 existing.sample_size = new.sample_size
                 existing.confidence = new.confidence
@@ -486,7 +512,8 @@ class TradeMemory:
                                        signal_confidence=trade.signal_confidence,
                                        supertrend_dir=trade.supertrend_dir,
                                        vwap_position=trade.vwap_position,
-                                       volatility_regime=getattr(trade, "volatility_regime", "")):
+                                       volatility_regime=getattr(trade, "volatility_regime", ""),
+                                       strategy=trade.strategy):
                 rule.total_predictions += 1
                 predicted_bad = rule.action in ("PENALIZE", "BLOCK", "REDUCE_SIZE")
                 actual_bad = not trade.is_win
@@ -510,6 +537,7 @@ class TradeMemory:
                              adx_value: float = 0, signal_confidence: str = "",
                              supertrend_dir: str = "", vwap_position: str = "",
                              volatility_regime: str = "",
+                             strategy: str = "omega_complete",
                              ) -> tuple[float, list[str]]:
         total = 0.0
         reasons: list[str] = []
@@ -522,7 +550,7 @@ class TradeMemory:
                                        entry_hour=entry_hour, entry_day=entry_day,
                                        adx_value=adx_value, signal_confidence=signal_confidence,
                                        supertrend_dir=supertrend_dir, vwap_position=vwap_position,
-                                       volatility_regime=volatility_regime):
+                                       volatility_regime=volatility_regime, strategy=strategy):
                 total += lesson.score_modifier
                 reasons.append(f"[LESSON] {lesson.rule}: {lesson.score_modifier:+.0f}")
                 lesson.hit_count += 1
@@ -534,10 +562,10 @@ class TradeMemory:
                                        entry_hour=entry_hour, entry_day=entry_day,
                                        adx_value=adx_value, signal_confidence=signal_confidence,
                                        supertrend_dir=supertrend_dir, vwap_position=vwap_position,
-                                       volatility_regime=volatility_regime):
+                                       volatility_regime=volatility_regime, strategy=strategy):
                 age = self._rule_age_days(rule, now)
                 decay = math.exp(-0.693 * age / (DECAY_HALF_LIFE_DAYS * 2))
-                weighted_mod = rule.score_modifier * abs(rule.confidence) * decay
+                weighted_mod = rule.score_modifier * min(abs(rule.confidence), 1.0) * decay
                 total += weighted_mod
                 reasons.append(f"[AUTO] {rule.pattern} (WR={rule.win_rate:.0%}, "
                                f"eff={rule.effectiveness:.0%}): {weighted_mod:+.1f}")
@@ -584,7 +612,7 @@ class TradeMemory:
 
     def get_kelly_sizing(self, symbol: str, side: str = "", **kwargs) -> float:
         base = _extract_base(symbol)
-        subset = [t for t in self._trades if base and base in t.symbol.upper()] if base else self._trades
+        subset = [t for t in self._trades if _extract_base(t.symbol) == base] if base else self._trades
 
         if len(subset) < MIN_SAMPLE_SIZE:
             return 1.0
@@ -633,18 +661,26 @@ class TradeMemory:
                            signal_confidence: str = "",
                            supertrend_dir: str = "",
                            vwap_position: str = "",
-                           volatility_regime: str = "") -> bool:
+                           volatility_regime: str = "",
+                           strategy: str = "omega_complete") -> bool:
         for key, value in condition.items():
+            key = _KEY_ALIASES.get(key, key)
+            if key not in _CONDITION_KEYS:
+                return False  # a rule we can't evaluate must not apply to everything
+            if key == "strategy" and value != strategy:
+                return False
+            if key == "direction" and value != ("SHORT" if side.startswith(("SELL", "SHORT")) else "LONG"):
+                return False
             if key == "symbol" and value.upper() not in symbol.upper():
                 return False
             if key == "symbol_contains" and value.upper() not in symbol.upper():
                 return False
             if key == "symbol_base":
-                if value.upper() not in symbol.upper():
+                if _extract_base(symbol) != value.upper():
                     return False
             if key == "side" and value != side:
                 return False
-            if key == "entry_hour" and value != entry_hour:
+            if key == "entry_hour" and int(value) != entry_hour:
                 return False
             if key == "entry_day" and value != entry_day:
                 return False
@@ -900,9 +936,10 @@ class TradeMemory:
         valid = [t for t in self._trades if t.r_multiple != 0]
         return sum(t.r_multiple for t in valid) / len(valid) if valid else 0.0
 
-    def get_expectancy(self, symbol: str = "") -> dict:
+    def get_expectancy(self, symbol: str = "", strategy: str = "") -> dict:
         base = _extract_base(symbol) if symbol else ""
-        subset = [t for t in self._trades if base and base in t.symbol.upper()] if base else self._trades
+        subset = [t for t in self._trades if (not base or _extract_base(t.symbol) == base)
+                  and (not strategy or t.strategy == strategy)]
         if len(subset) < MIN_SAMPLE_SIZE:
             return {"expectancy_r": 0, "expectancy_inr": 0, "sample": len(subset), "enough_data": False}
         wins = [t for t in subset if t.is_win]
@@ -911,9 +948,11 @@ class TradeMemory:
         avg_win = sum(t.pnl for t in wins) / len(wins) if wins else 0
         avg_loss = sum(abs(t.pnl) for t in losses) / len(losses) if losses else 0
         expectancy_inr = (win_rate * avg_win) - ((1 - win_rate) * avg_loss)
-        avg_win_r = sum(t.r_multiple for t in wins) / len(wins) if wins else 0
-        avg_loss_r = sum(abs(t.r_multiple) for t in losses) / len(losses) if losses else 0
-        expectancy_r = (win_rate * avg_win_r) - ((1 - win_rate) * avg_loss_r)
+        win_r = [t.r_multiple for t in wins if t.r_multiple]
+        loss_r = [abs(t.r_multiple) for t in losses if t.r_multiple]
+        avg_win_r = sum(win_r) / len(win_r) if win_r else 0
+        avg_loss_r = sum(loss_r) / len(loss_r) if loss_r else 0
+        expectancy_r = (win_rate * avg_win_r) - ((1 - win_rate) * avg_loss_r) if win_r and loss_r else 0
         profit_factor = (sum(t.pnl for t in wins) / sum(abs(t.pnl) for t in losses)) if losses and sum(abs(t.pnl) for t in losses) > 0 else 0
         return {
             "expectancy_r": round(expectancy_r, 3),

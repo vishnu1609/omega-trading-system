@@ -219,6 +219,42 @@ REDUCED_FEATURE_NAMES = [
     "minutes_from_open", "day_of_week",
 ]
 
+# What the win/loss model is trained on. Indicators that point up or down are
+# flipped for bearish signals, so "positive" always means "agrees with the trade".
+MODEL_FEATURE_NAMES = REDUCED_FEATURE_NAMES + ["is_credit"]
+_SIGNED = ("ema_spread_pct", "macd_histogram", "momentum_5", "obv_slope")
+
+
+def side_direction(side: str) -> int:
+    """+1 if the trade wants the index up, -1 if down, 0 if neither (straddle)."""
+    if "CE" not in side and "PE" not in side:
+        return 0
+    direction = 1 if "CE" in side else -1
+    return -direction if side.startswith("SELL") else direction
+
+
+def model_features(features: dict[str, float], side: str) -> np.ndarray:
+    direction = side_direction(side)
+    f = dict(features)
+    for name in _SIGNED:
+        f[name] = f.get(name, 0.0) * direction
+    f["rsi_14"] = 50 + (f.get("rsi_14", 50.0) - 50) * direction
+    f["is_credit"] = float(side.startswith("SELL"))
+    return features_to_array(f, MODEL_FEATURE_NAMES)
+
+
+def to_ml_candles(candles) -> list[Candle]:
+    """Convert signal-generator candles (datetime stamps, IST if naive)."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    out = []
+    for c in candles or []:
+        ts = c.timestamp
+        if isinstance(ts, dt.datetime):
+            ts = (ts if ts.tzinfo else ts.replace(tzinfo=ZoneInfo("Asia/Kolkata"))).timestamp()
+        out.append(Candle(float(ts), c.open, c.high, c.low, c.close, getattr(c, "volume", 0.0) or 0.0))
+    return out
+
 
 # === INDICATOR CALCULATIONS ===
 

@@ -319,21 +319,65 @@ class OmegaStrategy:
             pass
         if self.ml_engine:
             try:
-                candles = None
-                inst_name = payload.get("symbol", "")
-                if hasattr(self, 'sig_gen') and self.sig_gen and hasattr(self.sig_gen, '_candle_store'):
-                    candles = self.sig_gen._candle_store.get(inst_name)
-                if not candles and self.live_feed:
-                    candles = getattr(self.live_feed, 'candle_buffer', None)
-                if candles:
-                    from ml.features import Candle as MLCandle
-                    if not isinstance(candles[0], MLCandle):
-                        candles = [MLCandle(
-                            c.timestamp.timestamp() if hasattr(c.timestamp, 'timestamp') else float(c.timestamp),
-                            c.open, c.high, c.low, c.close, c.volume) for c in candles]
-                self.ml_engine.record_signal(payload, status, candles)
-            except Exception:
-                pass
+                inst = self._resolve_instrument(payload.get("symbol", "")) or payload.get("symbol", "")
+                payload["ml_signal_id"] = self.ml_engine.record_signal(
+                    payload, status, self._ml_candles(inst))
+            except Exception as e:
+                log.warning("ML signal record failed: %s", e)
+
+    def _ml_candles(self, inst_name: str) -> list:
+        from ml.features import to_ml_candles
+        store = getattr(getattr(self, "sig_gen", None), "_candle_store", {})
+        return to_ml_candles(store.get(inst_name))
+
+    def _record_executed(self, payload: dict, trade_symbol: str, positions: list[Position]) -> None:
+        """Log the signal behind a new trade so its result can be learned from."""
+        self._record_signal_audit(payload, "EXECUTED", trade_symbol=trade_symbol)
+        for pos in positions:
+            pos.ml_signal_id = payload.get("ml_signal_id") or 0
+
+    @staticmethod
+    def _entry_context(payload: dict) -> dict:
+        return {
+            "signal_score": payload.get("score", 0),
+            "signal_confidence": payload.get("confidence", "LOW"),
+            "adx_value": payload.get("adx", 0),
+            "vwap_position": payload.get("vwap_position", "UNKNOWN"),
+            "supertrend_dir": payload.get("supertrend_dir", "UNKNOWN"),
+            "volume_ratio": payload.get("volume_ratio", 1.0),
+            "atr_value": payload.get("atr", 0),
+            "rsi_value": payload.get("rsi", 50),
+            "bb_squeeze": payload.get("bb_squeeze", False),
+            "ema_aligned": payload.get("ema_aligned", False),
+            "orb_breakout": payload.get("orb_breakout", False),
+            "confluence_count": payload.get("bull_factors", 0) or payload.get("bear_factors", 0),
+            "choppiness": payload.get("choppiness", 50),
+            "volatility_regime": payload.get("volatility_regime", "NORMAL"),
+            "ensemble_regime": payload.get("ensemble_regime", ""),
+            "ensemble_confidence": payload.get("ensemble_confidence", 0),
+            "regime_aligned": 1 if payload.get("regime_aligned", True) else 0,
+        }
+
+    def _apply_memory(self, payload: dict, strategy: str) -> tuple[float, str]:
+        """(score change from learned rules, reason to block or "")."""
+        if not self.memory:
+            return 0.0, ""
+        now = datetime.now(IST)
+        ctx = {"symbol": payload["symbol"], "side": payload["side"], "strategy": strategy,
+               "entry_hour": now.hour, "entry_day": now.weekday(),
+               "adx_value": payload.get("adx", 0),
+               "signal_confidence": payload.get("confidence", ""),
+               "supertrend_dir": payload.get("supertrend_dir", ""),
+               "vwap_position": payload.get("vwap_position", ""),
+               "volatility_regime": payload.get("volatility_regime", "NORMAL")}
+        blocked, reason = self.memory.should_block(**ctx)
+        if blocked:
+            return 0.0, reason
+        adj, reasons = self.memory.get_score_adjustment(**ctx)
+        adj = max(-15.0, min(15.0, adj))
+        if reasons:
+            log.info("MEMORY: %+.1f score — %s", adj, "; ".join(reasons))
+        return adj, ""
 
     def _get_underlying_ltp(self, symbol: str) -> float:
         """Extract underlying name from option symbol and fetch its price."""
@@ -599,6 +643,15 @@ class OmegaStrategy:
             payload["score"] = score
             log.info("CE PENALTY: -1 score (CE historically weaker, score=%.0f)", score)
 
+        adj, block_reason = self._apply_memory(payload, "omega_complete")
+        if block_reason:
+            log.warning("Trade blocked by memory: %s", block_reason)
+            self._record_signal_audit(payload, "BLOCKED_MEMORY", block_reason)
+            return
+        if adj:
+            score = payload.get("score", 0) + adj
+            payload["score"] = score
+
         min_score = 38 if self.mode == "paper" else 55
         vol_regime = payload.get("volatility_regime", "NORMAL")
 
@@ -696,7 +749,7 @@ class OmegaStrategy:
         rolling_wr = 0.50
         rolling_n = 0
         if self.memory:
-            exp = self.memory.get_expectancy()
+            exp = self.memory.get_expectancy(strategy="omega_complete")
             rolling_wr = exp.get("win_rate", 0.50)
             rolling_n = exp.get("sample", 0)
         dyn_mult = self.re.dynamic_position_multiplier(
@@ -1001,21 +1054,10 @@ class OmegaStrategy:
 
         if self.ml_engine:
             try:
-                candles = []
-                if hasattr(self, 'sig_gen') and self.sig_gen and hasattr(self.sig_gen, '_candle_store'):
-                    candles = self.sig_gen._candle_store.get(inst_name, [])
-                if not candles and self.live_feed:
-                    candles = getattr(self.live_feed, 'candle_buffer', [])
-                if candles and len(candles) >= 50:
-                    from ml.features import Candle as MLCandle
-                    if not isinstance(candles[0], MLCandle):
-                        ml_candles = [MLCandle(
-                            c.timestamp.timestamp() if hasattr(c.timestamp, 'timestamp') else float(c.timestamp),
-                            c.open, c.high, c.low, c.close, c.volume) for c in candles]
-                    else:
-                        ml_candles = candles
+                ml_candles = self._ml_candles(inst_name)
+                if len(ml_candles) >= 50:
                     ml_result = self.ml_engine.evaluate_signal(
-                        ml_candles, signal_direction=direction, signal_score=score)
+                        ml_candles, signal_direction=direction, signal_score=score, side=side)
                     self._signal_context[trade_symbol] = ml_result
                     if not ml_result["approved"]:
                         log.info("ML SHADOW: %s %s would-block — %s (confidence=%.2f, regime=%s)",
@@ -1029,37 +1071,21 @@ class OmegaStrategy:
                 log.warning("ML evaluation error (continuing without ML): %s", e)
 
         if self.memory:
-            exp = self.memory.get_expectancy(trade_symbol)
+            exp = self.memory.get_expectancy(trade_symbol, strategy="omega_complete")
             if exp.get("enough_data") and exp.get("win_rate", 0) > 0:
                 kelly_size = self.re.kelly_position_size(
                     win_rate=exp["win_rate"],
-                    avg_win_r=exp.get("avg_win_r", 1.0),
-                    avg_loss_r=exp.get("avg_loss_r", 1.0),
+                    avg_win_r=exp["avg_win_inr"],  # only their ratio is used
+                    avg_loss_r=exp["avg_loss_inr"],
                     capital=self.guardrails.capital if self.guardrails else 100000,
                 )
                 max_qty_by_kelly = int(kelly_size / max(entry_price, 1)) if entry_price > 0 else quantity
                 if max_qty_by_kelly < quantity and max_qty_by_kelly >= lot_size:
-                    log.info("Kelly sizing: %d → %d (win=%.0f%%, R:R=%.1f:%.1f)",
+                    log.info("Kelly sizing: %d → %d (win=%.0f%%, avg win ₹%.0f, avg loss ₹%.0f)",
                              quantity, max_qty_by_kelly,
-                             exp["win_rate"] * 100, exp.get("avg_win_r", 0), exp.get("avg_loss_r", 0))
+                             exp["win_rate"] * 100, exp["avg_win_inr"], exp["avg_loss_inr"])
                     quantity = max_qty_by_kelly
                     signal.quantity = quantity
-
-            now = datetime.now(IST)
-            blocked, block_reason = self.memory.should_block(
-                symbol=trade_symbol, side=side,
-                entry_hour=now.hour, entry_day=now.weekday(),
-                volatility_regime=vol_regime)
-            if blocked:
-                log.warning("Trade blocked by memory: %s", block_reason)
-                return
-
-            adj, adj_reasons = self.memory.get_score_adjustment(
-                symbol=trade_symbol, side=side,
-                entry_hour=now.hour, entry_day=now.weekday(),
-                volatility_regime=vol_regime)
-            if adj_reasons:
-                log.info("Memory adjustments: %s", "; ".join(adj_reasons))
 
             if self.mode != "paper":
                 size_mod = self.memory.get_position_size_modifier(trade_symbol)
@@ -1253,6 +1279,8 @@ class OmegaStrategy:
         except Exception as e:
             log.warning("DB position upsert failed: %s", e)
 
+        self._record_executed(payload, trade_symbol, [position])
+
         if self.live_feed and contract and contract.security_id.isdigit():
             from core.live_feed import EXCHANGE_SEG_MAP
             seg_int = EXCHANGE_SEG_MAP.get(exchange_seg, 2)
@@ -1261,25 +1289,7 @@ class OmegaStrategy:
             log.info("LiveFeed subscribed: %s sid=%s",
                      trade_symbol, contract.security_id)
 
-        self._signal_context[trade_symbol] = {
-            "signal_score": payload.get("score", 0),
-            "signal_confidence": payload.get("confidence", "LOW"),
-            "adx_value": payload.get("adx", 0),
-            "vwap_position": payload.get("vwap_position", "UNKNOWN"),
-            "supertrend_dir": payload.get("supertrend_dir", "UNKNOWN"),
-            "volume_ratio": payload.get("volume_ratio", 1.0),
-            "atr_value": payload.get("atr", 0),
-            "rsi_value": payload.get("rsi", 50),
-            "bb_squeeze": payload.get("bb_squeeze", False),
-            "ema_aligned": payload.get("ema_aligned", False),
-            "orb_breakout": payload.get("orb_breakout", False),
-            "confluence_count": payload.get("bull_factors", 0) or payload.get("bear_factors", 0),
-            "choppiness": payload.get("choppiness", 50),
-            "volatility_regime": payload.get("volatility_regime", "NORMAL"),
-            "ensemble_regime": payload.get("ensemble_regime", ""),
-            "ensemble_confidence": payload.get("ensemble_confidence", 0),
-            "regime_aligned": 1 if payload.get("regime_aligned", True) else 0,
-        }
+        self._signal_context[trade_symbol] = self._entry_context(payload)
 
         sl_resp = self.om.place_sl_limit(
             security_id=security_id,
@@ -1334,6 +1344,12 @@ class OmegaStrategy:
             conf_lots = max(1, conf_lots - 1)
         quantity = lot_size * conf_lots
         strike_step = inst_cfg.get("strike_step", 50)
+
+        _, block_reason = self._apply_memory(payload, "omega_spread")
+        if block_reason:
+            log.warning("Spread blocked by memory: %s", block_reason)
+            self._record_signal_audit(payload, "BLOCKED_MEMORY", block_reason)
+            return
 
         if not self.option_chain:
             log.warning("No option chain resolver — cannot place spread")
@@ -1514,6 +1530,9 @@ class OmegaStrategy:
         if self.guardrails:
             self.guardrails.record_allocation(symbol, actual_max_loss * quantity)
 
+        self._signal_context[sell_contract.trade_symbol] = self._entry_context(payload)
+        self._record_executed(payload, f"{sell_contract.trade_symbol}/{hedge_contract.trade_symbol}", [position])
+
         log.info("SPREAD OPENED: SELL %s @ ₹%.2f / BUY %s @ ₹%.2f | "
                  "credit=₹%.2f, max_loss=₹%.2f/unit, width=%d, qty=%d",
                  sell_contract.trade_symbol, sell_fill,
@@ -1586,6 +1605,7 @@ class OmegaStrategy:
                     exit_time=trade.exit_time.isoformat(),
                     exit_reason=reason, strategy=pos.strategy,
                     balance_after=self.wallet.balance if self.wallet else 0,
+                    r_multiple=pos.r_multiple(trade.pnl),
                 )
                 db.delete_position(pos.security_id)
             except Exception as e:
@@ -1599,6 +1619,7 @@ class OmegaStrategy:
                 reason=reason, entry=pos.entry_price, exit_price=sell_ltp,
                 duration=f"credit=₹{pos.net_credit:.2f}",
             )
+            self._record_to_memory(pos, trade, reason)
 
     def _handle_straddle_entry(self, payload: dict) -> None:
         """Stopped straddle: sell ATM CE + ATM PE with 50% SL per leg.
@@ -1812,6 +1833,10 @@ class OmegaStrategy:
             if self.guardrails:
                 self.guardrails.record_allocation(leg.symbol, leg_margin)
 
+        for leg in (ce_pos, pe_pos):
+            self._signal_context[leg.symbol] = self._entry_context(payload)
+        self._record_executed(payload, f"{ce_pos.symbol}/{pe_pos.symbol}", [ce_pos, pe_pos])
+
         log.info("STRADDLE OPENED: SELL %s @ ₹%.2f + SELL %s @ ₹%.2f | "
                  "credit=₹%.2f, SL=50%% per leg, qty=%d, VIX=%.1f",
                  ce_contract.trade_symbol, ce_fill,
@@ -1843,8 +1868,8 @@ class OmegaStrategy:
         # Counterfactual resolution (throttled internally to every 5 min)
         if self.ml_engine:
             try:
-                prices = {sym: self._get_underlying_ltp(sym) for sym in ("NIFTY", "BANKNIFTY", "SENSEX")}
-                self.ml_engine.resolve_counterfactuals(prices)
+                self.ml_engine.resolve_counterfactuals(
+                    {sym: self._ml_candles(sym) for sym in ("NIFTY", "BANKNIFTY", "SENSEX")})
             except Exception:
                 pass
 
@@ -2516,7 +2541,7 @@ class OmegaStrategy:
                     supertrend_dir=ctx.get("supertrend_dir", ""),
                     vwap_position=ctx.get("vwap_position", ""),
                     hold_minutes=hold_min,
-                    r_multiple=pos.peak_profit_pct / max(abs(trade.pnl / max(trade.entry_price, 1)), 0.01) if trade.pnl != 0 else 0,
+                    r_multiple=pos.r_multiple(trade.pnl + pos.partial_pnl),
                     ensemble_regime=ctx.get("ensemble_regime", ""),
                     ensemble_confidence=ctx.get("ensemble_confidence", 0),
                     regime_aligned=ctx.get("regime_aligned", 1),
@@ -2548,14 +2573,16 @@ class OmegaStrategy:
         if not self.memory:
             return
         try:
-            ctx = self._signal_context.pop(pos.symbol, self._signal_context.pop(pos.security_id, {}))
+            ctx = self._signal_context.pop(pos.symbol, {})
+            pnl = trade.pnl + pos.partial_pnl
+            r_multiple = pos.r_multiple(pnl)
             trade_ctx = self.memory.build_trade_context(
                 symbol=pos.symbol, direction=pos.direction,
                 option_type=pos.option_type,
                 entry_price=pos.entry_price, exit_price=trade.exit_price,
-                sl_price=pos.sl_price, pnl=trade.pnl,
+                sl_price=pos.initial_sl, pnl=pnl,
                 entry_time=pos.entry_time, exit_time=trade.exit_time,
-                exit_reason=reason,
+                exit_reason=reason, quantity=pos.original_quantity, r_multiple=r_multiple,
                 signal_score=ctx.get("signal_score", 0),
                 signal_confidence=ctx.get("signal_confidence", "LOW"),
                 adx_value=ctx.get("adx_value", 0),
@@ -2570,43 +2597,12 @@ class OmegaStrategy:
 
             if self.ml_engine:
                 try:
-                    candles = []
-                    inst = self._resolve_instrument(pos.symbol) or ""
-                    if hasattr(self, 'sig_gen') and self.sig_gen and hasattr(self.sig_gen, '_candle_store'):
-                        candles = self.sig_gen._candle_store.get(inst, [])
-                        if not candles:
-                            log.debug("ML: no candles in store for inst=%s (symbol=%s), keys=%s",
-                                      inst, pos.symbol, list(self.sig_gen._candle_store.keys()))
-                    if not candles and self.live_feed:
-                        candles = getattr(self.live_feed, 'candle_buffer', [])
-                    if not candles or len(candles) < 50:
-                        log.info("ML OUTCOME SKIPPED: %s — only %d candles (need 50), inst=%s",
-                                 pos.symbol, len(candles), inst)
-                    if candles and len(candles) >= 50:
-                        from ml.features import Candle as MLCandle
-                        ml_candles = []
-                        for c in candles:
-                            if isinstance(c, MLCandle):
-                                ml_candles.append(c)
-                            else:
-                                import datetime as _dt
-                                t = c.timestamp.timestamp() if isinstance(c.timestamp, _dt.datetime) else float(c.timestamp)
-                                ml_candles.append(MLCandle(t, c.open, c.high, c.low, c.close, getattr(c, 'volume', 0.0)))
-                        is_win = trade.pnl > 0
-                        hold_secs = 0
-                        try:
-                            hold_secs = (trade.exit_time - trade.entry_time).total_seconds()
-                        except Exception:
-                            pass
-                        self.ml_engine.record_trade_outcome(
-                            ml_candles, is_win=is_win, pnl=trade.pnl,
-                            entry_time=str(pos.entry_time), symbol=pos.symbol,
-                            exit_reason=reason, hold_seconds=hold_secs)
-                        stats = self.ml_engine.get_model_stats()
-                        buf = stats.get("buffer", {})
-                        log.info("ML OUTCOME RECORDED: %s win=%s pnl=₹%.2f — signals=%d trades=%d",
-                                 pos.symbol, is_win, trade.pnl,
-                                 buf.get("signals", 0), buf.get("trades", 0))
+                    self.ml_engine.record_trade_outcome(
+                        signal_id=pos.ml_signal_id or None, symbol=pos.symbol,
+                        direction="SHORT_SPREAD" if pos.is_spread else pos.direction,
+                        entry_price=pos.entry_price, exit_price=trade.exit_price, pnl=pnl,
+                        exit_reason=reason, r_multiple=r_multiple,
+                        hold_seconds=(trade.exit_time - pos.entry_time).total_seconds())
                 except Exception as e:
                     log.warning("ML outcome recording failed: %s", e)
 

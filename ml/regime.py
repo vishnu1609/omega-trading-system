@@ -40,13 +40,13 @@ REGIME_NAMES = {
 }
 
 REGIME_FEATURES = [
-    "adx",
+    "adx_14",
     "atr_pct",
-    "bollinger_squeeze",
-    "choppiness_index",
-    "rsi",
+    "bb_squeeze",
+    "choppiness",
+    "rsi_14",
     "return_kurtosis",
-    "return_skewness",
+    "return_skew",
     "supertrend_dir",
     "volume_ratio",
     "hurst_exponent",
@@ -117,14 +117,13 @@ class RegimeDetector:
         return regime, confidence
 
     def _rule_based_fallback(self, features: dict[str, float]) -> tuple[Regime, dict[str, float]]:
-        adx = features.get("adx", 20)
+        adx = features.get("adx_14", 20)
         atr_pct = features.get("atr_pct", 0.5)
-        choppiness = features.get("choppiness_index", 50)
-        bb_squeeze = features.get("bollinger_squeeze", 0.5)
+        choppiness = features.get("choppiness", 50)
 
         if adx > 25 and choppiness < 45:
             regime = Regime.TRENDING
-        elif atr_pct > 1.5 or bb_squeeze < 0.3:
+        elif atr_pct > 1.5:
             regime = Regime.VOLATILE
         elif adx < 20 and choppiness > 55:
             regime = Regime.RANGING
@@ -171,9 +170,9 @@ class RegimeDetector:
         X_raw: np.ndarray,
         labels: np.ndarray,
     ) -> dict[int, Regime]:
-        adx_idx = REGIME_FEATURES.index("adx")
+        adx_idx = REGIME_FEATURES.index("adx_14")
         atr_idx = REGIME_FEATURES.index("atr_pct")
-        chop_idx = REGIME_FEATURES.index("choppiness_index")
+        chop_idx = REGIME_FEATURES.index("choppiness")
 
         cluster_profiles = {}
         for k in range(self.n_clusters):
@@ -237,6 +236,7 @@ class RegimeDetector:
         path = Path(path) if path else MODEL_DIR / "regime_detector.json"
 
         data = {
+            "features": REGIME_FEATURES,
             "n_clusters": self.n_clusters,
             "trained": self._trained,
             "centroids": self.centroids.tolist() if self.centroids is not None else None,
@@ -256,6 +256,9 @@ class RegimeDetector:
             return cls()
 
         data = json.loads(path.read_text())
+        if data.get("features") != REGIME_FEATURES:
+            log.warning("Ignoring %s: trained on different inputs", path.name)
+            return cls()
         model = cls(n_clusters=data["n_clusters"])
         model._trained = data["trained"]
         model.centroids = np.array(data["centroids"]) if data["centroids"] else None

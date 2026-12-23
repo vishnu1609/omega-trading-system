@@ -23,6 +23,7 @@ data/*.db-wal
 data/*.json
 data/instruments/
 data/ml/
+data/backups/
 
 # Logs
 logs/

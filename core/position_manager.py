@@ -76,6 +76,21 @@ class Position:
     straddle_pair_sid: str = ""
     straddle_total_credit: float = 0.0
     straddle_tp_target: float = 0.0
+    initial_sl: float = 0.0     # sl_price can be moved later; risk is measured from this
+    partial_pnl: float = 0.0    # booked by partial exits while the position stays open
+    ml_signal_id: int = 0
+
+    def __post_init__(self) -> None:
+        self.initial_sl = self.initial_sl or self.sl_price
+        self.original_quantity = self.original_quantity or self.quantity
+
+    def r_multiple(self, pnl: float) -> float:
+        """P&L as a multiple of the rupees at risk when the trade opened."""
+        per_unit = self.max_loss if self.is_spread else abs(self.entry_price - self.initial_sl)
+        risk = per_unit * self.original_quantity
+        if risk <= 0 or (not self.is_spread and self.initial_sl <= 0):
+            return 0.0
+        return round(pnl / risk, 3)
 
     @property
     def is_long(self) -> bool:
@@ -254,6 +269,7 @@ class PositionManager:
             quantity=quantity, entry_price=pos.entry_price, exit_price=exit_price,
             pnl=round(diff * quantity, 2), entry_time=pos.entry_time, exit_reason=reason)
         self._closed.append(trade)
+        pos.partial_pnl += trade.pnl
         return trade
 
     def close_all(self, reason: str = "SQUARE_OFF") -> list[ClosedTrade]:
@@ -320,6 +336,10 @@ class PositionManager:
                     "straddle_pair_sid": p.straddle_pair_sid,
                     "straddle_total_credit": p.straddle_total_credit,
                     "straddle_tp_target": p.straddle_tp_target,
+                    "initial_sl": p.initial_sl,
+                    "original_quantity": p.original_quantity,
+                    "partial_pnl": p.partial_pnl,
+                    "ml_signal_id": p.ml_signal_id,
                     } for sid, p in self._open.items()
                 },
                 "closed_count": len(self._closed),
@@ -382,6 +402,10 @@ class PositionManager:
                     straddle_pair_sid=data.get("straddle_pair_sid", ""),
                     straddle_total_credit=data.get("straddle_total_credit", 0.0),
                     straddle_tp_target=data.get("straddle_tp_target", 0.0),
+                    initial_sl=data.get("initial_sl", 0.0),
+                    original_quantity=data.get("original_quantity", 0),
+                    partial_pnl=data.get("partial_pnl", 0.0),
+                    ml_signal_id=data.get("ml_signal_id", 0),
                 )
                 self._open[sid] = pos
                 loaded += 1

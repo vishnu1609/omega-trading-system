@@ -1,15 +1,10 @@
 """
-Omega ML Engine — Self-Healing Intelligence Layer
+Omega ML Engine
 
-v2: SQLite-backed buffer + LightGBM + SGD online adapter.
-Replaces the JSON buffer + MLP neural net that was stuck at 0/20.
-
-Key changes from v1:
-  1. SQLite durable storage — survives crashes, no more lost training data
-  2. Counterfactual shadow logging — blocked signals tracked for what-if learning
-  3. LightGBM (max_depth=3, num_leaves=7) — works with 15+ samples vs MLP needing 100+
-  4. SGDClassifier online adapter — incremental updates between full retrains
-  5. E[R] >= +0.15R gate — expected R-multiple instead of raw p_win > 0.50
+Records every signal and trade, retrains a small LightGBM win/loss model every
+15 closed trades, and tests it only on later data. The model is advisory: its
+opinion is stored with each signal so it can be judged on new trades, but it
+never blocks or sizes one. Falls back to a linear model without LightGBM.
 """
 from __future__ import annotations
 
@@ -22,12 +17,13 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-from ml.features import Candle, extract_features, features_to_array, FEATURE_NAMES, REDUCED_FEATURE_NAMES
+from ml.features import (Candle, FEATURE_NAMES, MODEL_FEATURE_NAMES, extract_features,
+                         features_to_array, model_features)
 from ml.sqlite_buffer import MLBuffer
 from ml.regime import RegimeDetector, Regime, REGIME_NAMES
 from ml.regime_ensemble import EnsembleRegimeClassifier
 from ml.counterfactual import CounterfactualResolver
-from ml.validation import validate_from_buffer
+from ml.validation import MIN_TRAIN, fit_lgbm, to_matrix, walk_forward
 
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -41,7 +37,7 @@ try:
 except ImportError:
     lgb = None
     HAS_LGBM = False
-    log.warning("LightGBM not installed — ML engine will use SGD-only mode")
+    log.warning("LightGBM not installed — using the linear model")
 
 try:
     from sklearn.linear_model import SGDClassifier
@@ -83,13 +79,7 @@ class OmegaMLEngine:
         self._sgd_trained = False
         self._load_sgd()
 
-        self._trades_since_retrain = 0
         self._retrain_threshold = 15  # full retrain every 15 new trades
-        self._last_validation: dict = {}
-
-        # Track recent avg win/loss for E[R] calculation
-        self._avg_win_r = 1.5   # default assumption
-        self._avg_loss_r = -1.0
 
         log.info(
             "ML Engine v2 initialized — lgbm=%s, sgd=%s, buffer=%d signals/%d trades",
@@ -104,6 +94,7 @@ class OmegaMLEngine:
         candles: list[Candle],
         signal_direction: str = "LONG",
         signal_score: float = 0.0,
+        side: str = "BUY_CE",
     ) -> dict:
         features = extract_features(candles, lookback=50)
         if not features:
@@ -131,29 +122,8 @@ class OmegaMLEngine:
         if len(self._regime_history) > 100:
             self._regime_history = self._regime_history[-100:]
 
-        feat_array_full = features_to_array(features, FEATURE_NAMES)
-        feat_array_reduced = features_to_array(features, REDUCED_FEATURE_NAMES)
-        p_win, confidence_source = self._predict_win_prob(feat_array_reduced)
-
-        # E[R] gate: E[R] = p_win * avg_win_R + (1-p_win) * avg_loss_R - cost_R
-        expected_r = p_win * self._avg_win_r - (1 - p_win) * abs(self._avg_loss_r)
-        # Cost-adjust: ~₹65 round-trip cost on ₹200 premium × 65 lot ≈ 0.05R
-        cost_r = 0.05
-        expected_r -= cost_r
-        min_expected_r = 0.15  # require E[R] >= +0.15R after costs
-
-        approved = True
-        reason = "approved"
-
-        if self._lgbm_trained or self._sgd_trained:
-            if expected_r < min_expected_r:
-                approved = False
-                reason = f"low_expected_R ({expected_r:.2f} < {min_expected_r}, p_win={p_win:.2f})"
-
-            # Hard block: p_win < 0.35 regardless of E[R]
-            if p_win < 0.35:
-                approved = False
-                reason = f"ml_strong_loss_prediction (p_win={p_win:.2f})"
+        p_win, confidence_source, expected_r, approved = self._advise(features, side)
+        reason = "approved" if approved else f"low_expected_R ({expected_r:.2f}, p_win={p_win:.2f})"
 
         regime_adjustments = self._get_regime_adjustments(regime, signal_direction)
 
@@ -181,28 +151,28 @@ class OmegaMLEngine:
             },
         }
 
+    def _payoff(self) -> float:
+        """Average win divided by average loss on bought options."""
+        stats = self.buffer.get_trade_stats("LONG")
+        if stats["total"] < 10 or not stats["avg_win"] or not stats["avg_loss"]:
+            return 1.5
+        return stats["avg_win"] / abs(stats["avg_loss"])
+
+    def _advise(self, features: dict[str, float], side: str) -> tuple[float, str, float, bool]:
+        """(win probability, model used, expected R after costs, would the model take it)."""
+        p_win, source = self._predict_win_prob(model_features(features, side))
+        expected_r = p_win * self._payoff() - (1 - p_win) - 0.05
+        return p_win, source, expected_r, source == "default" or expected_r >= 0.15
+
     def _predict_win_prob(self, feat_array: np.ndarray) -> tuple[float, str]:
-        """Get win probability from best available model."""
-        if feat_array.ndim == 1:
-            feat_array = feat_array.reshape(1, -1)
-
-        # Primary: LightGBM
-        if self._lgbm_trained and self._lgbm_model is not None:
-            try:
-                probs = self._lgbm_model.predict(feat_array)
-                return float(probs[0]), "lgbm"
-            except Exception as e:
-                log.warning("LGBM predict failed: %s", e)
-
-        # Fallback: SGD online adapter
-        if self._sgd_trained and self._sgd_model is not None and self._sgd_scaler is not None:
-            try:
-                X_scaled = self._sgd_scaler.transform(feat_array)
-                probs = self._sgd_model.predict_proba(X_scaled)
-                return float(probs[0, 1]), "sgd"
-            except Exception as e:
-                log.warning("SGD predict failed: %s", e)
-
+        X = feat_array.reshape(1, -1)
+        try:
+            if self._lgbm_trained:
+                return float(self._lgbm_model.predict(X)[0]), "lgbm"
+            if self._sgd_trained:
+                return float(self._sgd_model.predict_proba(self._sgd_scaler.transform(X))[0, 1]), "sgd"
+        except Exception as e:
+            log.warning("ML prediction failed: %s", e)
         return 0.5, "default"
 
     def record_signal(
@@ -214,11 +184,15 @@ class OmegaMLEngine:
         """Record every signal (executed or blocked) to SQLite."""
         features = None
         feature_names = None
+        p_win = ml_approved = None
         if candles and len(candles) >= 50:
             feat_dict = extract_features(candles, lookback=50)
             if feat_dict:
                 features = features_to_array(feat_dict, FEATURE_NAMES).tolist()
                 feature_names = FEATURE_NAMES
+                p, source, _, ok = self._advise(feat_dict, payload.get("side", ""))
+                if source != "default":
+                    p_win, ml_approved = round(p, 4), ok
 
         signal_id = self.buffer.log_signal(
             symbol=payload.get("symbol", ""),
@@ -235,6 +209,8 @@ class OmegaMLEngine:
             atr_pct=payload.get("atr_pct", 0),
             bb_position=payload.get("bb_position", 0.5),
             volume_ratio=payload.get("volume_ratio", 1.0),
+            p_win=p_win,
+            ml_approved=ml_approved,
         )
 
         log.info("Signal logged for ML: %s %s %s score=%.0f (signals=%d)",
@@ -243,208 +219,79 @@ class OmegaMLEngine:
 
         return signal_id
 
+    @property
+    def trades_since_retrain(self) -> int:
+        return max(0, self.buffer.trade_count() - self.buffer.get_meta("trades_at_retrain", 0))
+
     def record_trade_outcome(
         self,
-        candles: list[Candle],
-        is_win: bool,
-        pnl: float = 0.0,
-        entry_time: str = "",
-        symbol: str = "",
+        signal_id: int | None,
+        symbol: str,
+        direction: str,
+        entry_price: float,
+        exit_price: float,
+        pnl: float,
         exit_reason: str = "",
         hold_seconds: float = 0,
         r_multiple: float = 0,
-        signal_id: int | None = None,
     ) -> None:
-        features = None
-        if candles and len(candles) >= 50:
-            feat_dict = extract_features(candles, lookback=50)
-            if feat_dict:
-                features = features_to_array(feat_dict, FEATURE_NAMES).tolist()
-
+        """Save a closed trade and label the signal that opened it."""
+        is_win = pnl > 0
         trade_id = self.buffer.log_trade(
-            symbol=symbol,
-            direction="LONG",
-            entry_price=0,
+            symbol=symbol, direction=direction, entry_price=entry_price,
             regime=REGIME_NAMES[self._last_regime],
-            features=features,
-            signal_id=signal_id,
-        )
+            features=self.buffer.signal_features(signal_id), signal_id=signal_id)
         self.buffer.close_trade(
-            trade_id=trade_id,
-            exit_price=0,
-            pnl=pnl,
-            is_win=is_win,
-            exit_reason=exit_reason,
-            hold_seconds=hold_seconds,
-            r_multiple=r_multiple,
-        )
-
-        log.info(
-            "Trade recorded for ML: %s, pnl=%.2f, regime=%s (buffer=%d)",
-            "WIN" if is_win else "LOSS",
-            pnl,
-            REGIME_NAMES[self._last_regime],
-            self.buffer.trade_count(),
-        )
-
-        # Update running E[R] estimates
-        self._update_r_estimates(is_win, r_multiple)
-
-        # SGD online update (single sample)
-        if features and HAS_SKLEARN:
-            self._sgd_partial_fit(features, is_win)
-
-        self._trades_since_retrain += 1
-        if self.auto_train and self._trades_since_retrain >= self._retrain_threshold:
+            trade_id=trade_id, exit_price=exit_price, pnl=pnl, is_win=is_win,
+            exit_reason=exit_reason, hold_seconds=hold_seconds, r_multiple=r_multiple)
+        log.info("Trade recorded for ML: %s %s pnl=%.2f signal=%s (%d/%d to retrain)",
+                 symbol, "WIN" if is_win else "LOSS", pnl, signal_id,
+                 self.trades_since_retrain, self._retrain_threshold)
+        if self.auto_train and self.trades_since_retrain >= self._retrain_threshold:
             self._full_retrain()
 
-    def _update_r_estimates(self, is_win: bool, r_multiple: float) -> None:
-        """Exponential moving average of win/loss R-multiples."""
-        alpha = 0.1  # slow decay
-        if is_win and r_multiple > 0:
-            self._avg_win_r = self._avg_win_r * (1 - alpha) + r_multiple * alpha
-        elif not is_win:
-            loss_r = abs(r_multiple) if r_multiple != 0 else 1.0
-            self._avg_loss_r = self._avg_loss_r * (1 - alpha) + loss_r * alpha
-
-    def _sgd_partial_fit(self, features: list[float], is_win: bool) -> None:
-        """Online SGD update — single sample incremental learning (reduced features)."""
-        if not HAS_SKLEARN:
-            return
-
-        # Extract reduced features from full feature vector
-        if len(features) == len(FEATURE_NAMES):
-            reduced = [features[FEATURE_NAMES.index(n)] if n in FEATURE_NAMES else 0.0
-                       for n in REDUCED_FEATURE_NAMES]
-        else:
-            reduced = features[:len(REDUCED_FEATURE_NAMES)]
-        X = np.array([reduced], dtype=np.float32)
-        y = np.array([1 if is_win else 0])
-
-        if self._sgd_scaler is None:
-            self._sgd_scaler = StandardScaler()
-            self._sgd_scaler.fit(X)
-        try:
-            X_scaled = self._sgd_scaler.transform(X)
-        except Exception:
-            self._sgd_scaler.fit(X)
-            X_scaled = self._sgd_scaler.transform(X)
-
-        if self._sgd_model is None:
-            self._sgd_model = SGDClassifier(
-                loss="log_loss", penalty="l2", alpha=0.001,
-                max_iter=1, warm_start=True, random_state=42,
-            )
-            self._sgd_model.partial_fit(X_scaled, y, classes=[0, 1])
-        else:
-            self._sgd_model.partial_fit(X_scaled, y)
-
-        self._sgd_trained = True
-
-    def _full_retrain(self) -> None:
-        """Full retrain of LightGBM on all available data."""
-        X_list, y_list = self.buffer.get_training_data(min_samples=15)
-        if not X_list:
-            log.info("Skipping retrain: insufficient training data")
-            return
-
-        X_full = np.array(X_list, dtype=np.float32)
-        y = np.array(y_list, dtype=np.int32)
-
-        # Extract reduced features from full feature vectors for LightGBM
-        reduced_indices = []
-        for rname in REDUCED_FEATURE_NAMES:
-            if rname in FEATURE_NAMES:
-                reduced_indices.append(FEATURE_NAMES.index(rname))
-            else:
-                reduced_indices.append(0)
-        X_reduced = X_full[:, reduced_indices] if X_full.shape[1] > max(reduced_indices) else X_full
-
-        wins = int(y.sum())
-        losses = len(y) - wins
-        log.info("Full retrain: %d samples (%d W / %d L), using %d/%d features",
-                 len(y), wins, losses, len(REDUCED_FEATURE_NAMES), len(FEATURE_NAMES))
-
-        # LightGBM training on reduced feature set
+    def _full_retrain(self) -> bool:
+        """Retrain on every labelled signal, then test on later data."""
+        rows = self.buffer.training_rows()
+        if len(rows) < MIN_TRAIN or len({r["won"] for r in rows}) < 2:
+            log.info("Skipping retrain: %d labelled signals (need %d, with wins and losses)",
+                     len(rows), MIN_TRAIN)
+            return False
+        X, y = to_matrix(rows)
+        real = sum(r["real"] for r in rows)
+        validation = None
         if HAS_LGBM:
             try:
-                train_data = lgb.Dataset(X_reduced, label=y, free_raw_data=False,
-                                         feature_name=REDUCED_FEATURE_NAMES)
-
-                params = {
-                    "objective": "binary",
-                    "metric": "binary_logloss",
-                    "max_depth": 3,
-                    "num_leaves": 7,
-                    "learning_rate": 0.1,
-                    "min_child_samples": max(3, len(y) // 10),
-                    "subsample": 0.8,
-                    "colsample_bytree": 0.8,
-                    "reg_alpha": 0.1,
-                    "reg_lambda": 1.0,
-                    "verbose": -1,
-                    "seed": 42,
-                }
-
-                n_rounds = min(100, max(20, len(y) * 2))
-                self._lgbm_model = lgb.train(
-                    params, train_data, num_boost_round=n_rounds,
-                )
+                self._lgbm_model = fit_lgbm(X, y)
                 self._lgbm_trained = True
                 self._save_lgbm()
-
-                preds = self._lgbm_model.predict(X_reduced)
-                accuracy = np.mean((preds > 0.5).astype(int) == y)
-                log.info("LightGBM retrained: %d rounds, %d features, accuracy=%.1f%%",
-                         n_rounds, len(REDUCED_FEATURE_NAMES), accuracy * 100)
+                validation = walk_forward(rows)
             except Exception as e:
                 log.warning("LightGBM retrain failed: %s", e)
-
-        # Also update SGD scaler with reduced features
         if HAS_SKLEARN:
             try:
-                self._sgd_scaler = StandardScaler()
-                self._sgd_scaler.fit(X_reduced)
-                self._sgd_model = SGDClassifier(
-                    loss="log_loss", penalty="l2", alpha=0.001,
-                    max_iter=100, warm_start=True, random_state=42,
-                )
-                X_scaled = self._sgd_scaler.transform(X_reduced)
-                self._sgd_model.fit(X_scaled, y)
+                self._sgd_scaler = StandardScaler().fit(X)
+                self._sgd_model = SGDClassifier(loss="log_loss", alpha=0.01, max_iter=1000,
+                                                random_state=42)
+                self._sgd_model.fit(self._sgd_scaler.transform(X), y)
                 self._sgd_trained = True
                 self._save_sgd()
             except Exception as e:
                 log.warning("SGD retrain failed: %s", e)
-
-        # Retrain K-Means regime detector (kept as secondary cross-check)
+        if not (self._lgbm_trained or self._sgd_trained):
+            return False
         try:
-            feature_dicts = []
-            for feat_list in X_list:
-                fd = dict(zip(FEATURE_NAMES, feat_list))
-                feature_dicts.append(fd)
             self.regime_detector = RegimeDetector()
-            self.regime_detector.train(feature_dicts)
+            self.regime_detector.train([r["features"] for r in rows])
             self.regime_detector.save()
         except Exception as e:
             log.warning("Regime retrain failed: %s", e)
-
-        self._trades_since_retrain = 0
-
-        # Purged walk-forward validation on every retrain
-        try:
-            report = validate_from_buffer(self.buffer)
-            if report.folds:
-                self._last_validation = {
-                    "folds": len(report.folds),
-                    "oos_accuracy": report.avg_accuracy,
-                    "oos_f1": report.avg_f1,
-                    "overfit_ratio": report.overfit_ratio,
-                    "summary": report.summary(),
-                }
-                if report.overfit_ratio > 1.5:
-                    log.warning("OVERFIT ALERT: %.2fx — consider increasing regularisation", report.overfit_ratio)
-        except Exception as e:
-            log.warning("Walk-forward validation failed: %s", e)
+        self.buffer.set_meta("trades_at_retrain", self.buffer.trade_count())
+        self.buffer.set_meta("last_training", {
+            "time": datetime.now(IST).isoformat(), "signals": len(rows), "real_trades": real,
+            "wins": int(y.sum()), "validation": validation})
+        log.info("ML retrained on %d signals (%d real trades, %d wins)", len(rows), real, y.sum())
+        return True
 
     def _get_regime_adjustments(self, regime: Regime, direction: str) -> dict:
         if regime == Regime.TRENDING:
@@ -511,32 +358,20 @@ class OmegaMLEngine:
                 "trades": self.buffer.trade_count(),
                 "trade_stats": stats,
                 "retrain_threshold": self._retrain_threshold,
-                "trades_since_retrain": self._trades_since_retrain,
+                "trades_since_retrain": self.trades_since_retrain,
             },
-            "expected_r": {
-                "avg_win_r": round(self._avg_win_r, 2),
-                "avg_loss_r": round(self._avg_loss_r, 2),
-                "min_required": 0.15,
-            },
-            "confidence_threshold": self.min_confidence,
-            "validation": self._last_validation if self._last_validation else "not yet run",
+            "last_training": self.buffer.get_meta("last_training"),
+            "shadow": self.buffer.shadow_stats(),
         }
 
     def kelly_fraction(self) -> float:
         """Half-Kelly fraction from trade history. Returns 0.0-0.5 (capped)."""
-        stats = self.buffer.get_trade_stats()
-        total = stats.get("total", 0)
-        if total < 10:
+        stats = self.buffer.get_trade_stats("LONG")
+        if stats["total"] < 10:
             return 0.10  # default 10% until enough history
-        win_rate = stats.get("win_rate", 50) / 100
-        avg_win = self._avg_win_r
-        avg_loss = abs(self._avg_loss_r)
-        if avg_loss <= 0:
-            return 0.10
-        b = avg_win / avg_loss  # payoff ratio
-        kelly = (win_rate * b - (1 - win_rate)) / b
-        half_kelly = max(0.02, min(0.50, kelly / 2))
-        return round(half_kelly, 3)
+        win_rate, payoff = stats["win_rate"] / 100, self._payoff()
+        kelly = (win_rate * payoff - (1 - win_rate)) / payoff
+        return round(max(0.02, min(0.50, kelly / 2)), 3)
 
     def force_retrain(self) -> dict:
         self._full_retrain()
@@ -553,19 +388,18 @@ class OmegaMLEngine:
         log.info("LightGBM saved: %s", path)
 
     def _load_lgbm(self) -> None:
-        if not HAS_LGBM:
+        path = MODEL_DIR / "lgbm_signal.txt"
+        if not HAS_LGBM or not path.exists():
             return
-        # Prefer 100K-trained model, fall back to incremental model
-        for name in ("lgbm_100k.txt", "lgbm_signal.txt"):
-            path = MODEL_DIR / name
-            if path.exists():
-                try:
-                    self._lgbm_model = lgb.Booster(model_file=str(path))
-                    self._lgbm_trained = True
-                    log.info("LightGBM loaded: %s", path)
-                    return
-                except Exception as e:
-                    log.warning("LightGBM load failed (%s): %s", name, e)
+        try:
+            model = lgb.Booster(model_file=str(path))
+        except Exception as e:
+            log.warning("LightGBM load failed: %s", e)
+            return
+        if model.feature_name() != MODEL_FEATURE_NAMES:
+            log.warning("Ignoring %s: trained on different inputs", path.name)
+            return
+        self._lgbm_model, self._lgbm_trained = model, True
 
     def _save_sgd(self) -> None:
         if not HAS_SKLEARN or self._sgd_model is None:
@@ -576,21 +410,16 @@ class OmegaMLEngine:
         log.info("SGD model saved")
 
     def _load_sgd(self) -> None:
-        if not HAS_SKLEARN:
+        path = MODEL_DIR / "sgd_signal.pkl"
+        if not HAS_SKLEARN or not path.exists():
             return
-        for name in ("sgd_100k.pkl", "sgd_signal.pkl"):
-            path = MODEL_DIR / name
-            if path.exists():
-                try:
-                    with open(path, "rb") as f:
-                        data = pickle.load(f)
-                    self._sgd_model = data["model"]
-                    self._sgd_scaler = data["scaler"]
-                    self._sgd_trained = True
-                    log.info("SGD model loaded: %s", name)
-                    return
-                except Exception as e:
-                    log.warning("SGD load failed (%s): %s", name, e)
+        try:
+            data = pickle.loads(path.read_bytes())
+            if data["scaler"].n_features_in_ == len(MODEL_FEATURE_NAMES):
+                self._sgd_model, self._sgd_scaler = data["model"], data["scaler"]
+                self._sgd_trained = True
+        except Exception as e:
+            log.warning("SGD load failed: %s", e)
 
     def _migrate_json_buffer(self) -> None:
         """One-time migration from old JSON trade buffer."""
@@ -602,9 +431,9 @@ class OmegaMLEngine:
                 old_path.rename(backup)
                 log.info("Migrated %d trades, old file backed up to %s", count, backup)
 
-    def resolve_counterfactuals(self, underlying_prices: dict[str, float] | None = None) -> int:
-        """Run counterfactual resolution on blocked signals. Call from main loop."""
-        return self.counterfactual.maybe_resolve(underlying_prices)
+    def resolve_counterfactuals(self, candles_by_symbol: dict[str, list[Candle]]) -> int:
+        """Label skipped signals from index candles. Call from the main loop."""
+        return self.counterfactual.maybe_resolve(candles_by_symbol)
 
     def save_all(self) -> None:
         self._save_lgbm()

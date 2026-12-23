@@ -445,10 +445,13 @@ const VIEWS = {
   },
 
   ml() {
-    const m = S.ml || {}, b = m.buffer || {}, state = (x, y = 'Not trained') => x?.trained ? '<span class="up">Trained</span>' : y;
-    return head('ML engine') + `<div class="two"><section><h2>Models</h2><div class="panel">${facts([['LightGBM classifier', state(m.lgbm)], ['SGD online learner', state(m.sgd)], ['Market regime detector', state(m.regime_detector, 'Rule based')], ['Current regime', esc(words(m.regime_detector?.current_regime || 'Unknown'))]])}</div></section>
-      <section><h2>Training data</h2><div class="panel">${facts([['Signals logged', n(b.signals, 0)], ['Trades logged', n(b.trades, 0)], ['Trades since last training', `${b.trades_since_retrain || 0} of ${b.retrain_threshold ?? '–'}`], ['Minimum confidence', m.confidence_threshold ? `${n(m.confidence_threshold * 100, 0)}%` : '–'], ['Validation', esc(words(m.validation || 'Not yet run'))]])}</div></section></div>
-      ${m.lgbm?.trained || m.sgd?.trained ? '' : '<p class="sec">Neither classifier is trained yet, so trades are chosen by the rule-based score alone.</p>'}`;
+    const m = S.ml || {}, b = m.buffer || {}, t = m.last_training || {}, v = t.validation, w = m.shadow || {}, state = (x, y = 'Not trained') => x?.trained ? '<span class="up">Trained</span>' : y;
+    const group = g => g?.trades ? `${n(g.trades, 0)} trades, ${n(g.wins / g.trades * 100, 0)}% won, ${pl(g.pnl)}` : 'None yet';
+    return head('ML engine', '<span class="tag">Advisory only</span>') + `<div class="two"><section><h2>Models</h2><div class="panel">${facts([['LightGBM classifier', state(m.lgbm)], ['Linear backup model', state(m.sgd)], ['Market regime detector', state(m.regime_detector, 'Rule based')], ['Current regime', esc(words(m.regime_detector?.current_regime || 'Unknown'))]])}</div></section>
+      <section><h2>Training data</h2><div class="panel">${facts([['Signals logged', n(b.signals, 0)], ['Trades logged', n(b.trades, 0)], ['Trades since last training', `${b.trades_since_retrain || 0} of ${b.retrain_threshold ?? '–'}`], ['Last trained on', t.signals ? `${n(t.signals, 0)} signals (${n(t.real_trades, 0)} real trades)` : 'Not yet']])}</div></section>
+      <section><h2>Test on later data</h2><div class="panel">${v ? facts([['Model accuracy', `${n(v.accuracy, 1)}%`], ['Always guessing the usual result', `${n(v.baseline_accuracy, 1)}%`], ['Signals tested', n(v.tested_on, 0)], ['Better than guessing', v.beats_baseline ? '<span class="up">Yes</span>' : 'Not yet']]) : '<p class="sec">Not enough labelled signals yet.</p>'}</div></section>
+      <section><h2>Advice on trades taken</h2><div class="panel">${facts([['Model agreed', group(w.approved)], ['Model would have skipped', group(w.advised_skip)]])}</div></section></div>
+      <p class="sec">The rule-based score picks the trades. The model only records its opinion, so it can be judged on new trades.</p>`;
   },
 
   system() {
