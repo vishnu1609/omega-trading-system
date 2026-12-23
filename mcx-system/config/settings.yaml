@@ -23,7 +23,7 @@ strategy:
 
 imessage:
   enabled: true
-  recipient: "tvishnuteja16@gmail.com"
+  recipient: "${IMESSAGE_RECIPIENT}"
 
 signal_generator:
   watch: ["GOLD", "CRUDEOIL", "NATURALGAS"]

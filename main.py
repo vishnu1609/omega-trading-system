@@ -223,7 +223,7 @@ def main() -> None:
     if _platform.system() == "Darwin":
         im_cfg = settings.get("imessage", {})
         tg = _AlertClass(
-            recipient=im_cfg.get("recipient", ""),
+            recipient=resolve_env(im_cfg.get("recipient", "")),
             enabled=im_cfg.get("enabled", True),
         )
     else:

@@ -128,7 +128,7 @@ def main() -> None:
 
     im_cfg = settings.get("imessage", {})
     tg = IMessageAlert(
-        recipient=im_cfg.get("recipient", ""),
+        recipient=resolve_env(im_cfg.get("recipient", "")),
         enabled=im_cfg.get("enabled", True),
     )
 

@@ -33,7 +33,7 @@ webhook:
 
 imessage:
   enabled: true
-  recipient: "tvishnuteja16@gmail.com"
+  recipient: "${IMESSAGE_RECIPIENT}"
 
 telegram:
   enabled: true
