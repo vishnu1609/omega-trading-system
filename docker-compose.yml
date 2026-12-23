@@ -6,9 +6,11 @@ services:
     container_name: omega-trading
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"  # this computer only
     env_file:
       - .env
+    environment:
+      WEBHOOK_HOST: "0.0.0.0"  # inside the container; the port mapping limits access
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs

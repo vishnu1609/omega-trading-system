@@ -108,3 +108,30 @@ def test_nifty_spread_is_100_points_and_fits_risk_cap(env):  # noqa: F811
     cfg = SPREAD_CONFIG["NIFTY"]
     assert (cfg["hedge_otm"] - cfg["sell_otm"]) * 50 == cfg["width_target"] == 100
     assert env.s.guardrails.check_spread_risk(100 - cfg["MIN_CREDIT"], 65, 65)
+
+
+def test_dashboard_is_limited_to_this_computer():
+    from pathlib import Path
+
+    import yaml
+    root = Path(__file__).parent.parent
+    assert yaml.safe_load((root / "config/settings.yaml").read_text())["webhook"]["host"] == "127.0.0.1"
+    ports = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]["omega"]["ports"]
+    assert all(p.startswith("127.0.0.1:") for p in ports)
+
+
+def test_next_session_skips_holiday_and_weekend(monkeypatch):
+    from datetime import datetime
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 24, 16, 0, tzinfo=tz)
+
+    class Calendar:
+        def is_trading_day(self, d):
+            return d.isoformat() != "2026-12-25"
+
+    monkeypatch.setattr(dash, "datetime", Now)
+    monkeypatch.setattr(dash, "_bot", {"calendar": Calendar()})
+    assert dash._next_session() == "2026-12-28"

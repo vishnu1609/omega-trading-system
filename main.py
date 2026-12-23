@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sqlite3
 import sys
@@ -379,7 +380,7 @@ def main() -> None:
         target=uvicorn.run,
         kwargs={
             "app": app,
-            "host": webhook_cfg.get("host", "127.0.0.1"),
+            "host": os.environ.get("WEBHOOK_HOST") or webhook_cfg.get("host", "127.0.0.1"),
             "port": webhook_cfg.get("port", 8000),
             "log_level": "warning",
         },

@@ -67,13 +67,26 @@ section{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 24px}
 .two>section{align-content:start}
 
-/* Account summary */
-.account{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);gap:32px}
-.balance{font-size:38px;font-weight:600;letter-spacing:-.012em;line-height:1.15;margin:2px 0 6px}
+[hidden]{display:none!important}
+/* Today */
+.trades td,.trades th{padding-left:12px;padding-right:12px}.trades input{width:130px}
+.hello h1{font-size:30px;letter-spacing:-.022em}.hello p{font-size:16px;margin-top:4px}
+.stack{display:grid;gap:28px;align-content:start}
+.log{list-style:none;padding:0}
+.log li{display:flex;gap:16px;align-items:baseline;padding:11px 18px;border-top:1px solid var(--line)}
+.log li:first-child{border-top:0}.log li>div{flex:1;min-width:0}
+.log time{color:var(--ink-3);font-variant-numeric:tabular-nums}
+.log small,td small{display:block;font-size:12px;color:var(--ink-3)}
+.more{width:100%;background:none;border:0;border-top:1px solid var(--line);padding:11px;color:var(--gold);font-weight:500;cursor:pointer}
+.more:hover{background:var(--raised)}
+.ends{display:flex;justify-content:space-between;gap:6px 18px;flex-wrap:wrap;margin-top:12px;color:var(--ink-2)}
+.ends b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.foot{justify-content:space-between;align-items:flex-start}
+summary{cursor:pointer;color:var(--ink-2);padding:6px 0;font-weight:500}summary:hover{color:var(--ink)}
+details[open]{flex:1 1 100%}details>div{margin:10px 0}
 .facts{display:grid;gap:0}
 .facts div{display:flex;justify-content:space-between;gap:16px;padding:9px 0;border-top:1px solid var(--line)}
 .facts dt{color:var(--ink-2)}.facts dd{font-weight:600;font-variant-numeric:tabular-nums;text-align:right}
-.account .facts{margin-top:20px}
 
 /* Attention list */
 .notes{list-style:none;padding:0;display:grid;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
@@ -154,18 +167,18 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:var(--raised);border:1px solid var(--line-strong);
   border-radius:9px;padding:11px 18px;box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:20;font-weight:500;max-width:calc(100vw - 32px)}
 
-@media(max-width:1000px){.account,.two{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1000px){.two{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:760px){
   body{display:block}
   .side{position:static;height:auto;padding:12px 16px 0;gap:10px;border-right:0}
   .side footer{display:none}.brand{padding:0}
-  nav{flex-direction:row;gap:4px;overflow-x:auto;margin:0 -16px;padding:0 16px 10px;scrollbar-width:none}
-  nav div{flex-direction:row}
-  nav button{gap:6px}
+  nav{gap:4px;padding-bottom:10px;overflow:visible}
+  nav div{flex-direction:row;flex-wrap:wrap}
+  .hello h1{font-size:25px}
+  nav button{gap:6px;padding:8px 9px}
   .top{padding:10px 16px;gap:8px 18px}.idx{gap:6px 18px}.top .end{margin-left:0}
   .view{padding:20px 16px 48px;gap:24px}
   .panel{padding:16px}.panel.flush{padding:0}
-  .balance{font-size:32px}
   .bar{grid-template-columns:92px minmax(0,1fr) 80px;gap:10px}
   .strip,.strip.six{grid-template-columns:1fr 1fr}
   .notes li{flex-direction:column;gap:6px}
@@ -191,11 +204,10 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
 (() => {
 let csrf = '__CSRF_TOKEN__';
 const $ = id => document.getElementById(id);
-const NAV = [
-  [['overview','Overview'],['positions','Positions'],['trades','Trades'],['signals','Signals'],['chain','Option chain']],
-  [['performance','Performance'],['reverse','Trade review'],['risk','Risk']],
-  [['ml','ML engine'],['system','System'],['goal','Goal']],
-];
+const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance']];
+const MORE = [['signals','Signals'],['chain','Option chain'],['reverse','Trade review'],['risk','Risk'],['ml','ML engine'],['system','System'],['goal','Goal']];
+const opened = new Set();
+let filter = 'all', more = false;
 let S = null, P = null, view = 'overview', offline = false, armed = null;
 let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false};
 let perfKey = null, lastSwing = null, swingQuiet = 0;
@@ -210,8 +222,15 @@ const pl = (v, d) => `<span class="num ${tone(v)}">${pnl(v, d)}</span>`;
 const words = s => { s = String(s || '').replace(/_/g, ' ').toLowerCase().replace(/\b(sl|tp|pnl|atr|eod)\b/g, m => m.toUpperCase()); return s.charAt(0).toUpperCase() + s.slice(1); };
 const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const day = s => s ? `${+s.slice(8,10)} ${MON[+s.slice(5,7) - 1]}` : '';
+const longDay = s => `${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][new Date(s.slice(0,10) + 'T00:00Z').getUTCDay()]} ${day(s)}`;
 const stamp = s => s ? `${day(s)}, ${s.slice(11,16)}` : '';
-const contract = s => String(s || '').split('/').map(x => x.replace(/^(BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTY|SENSEX)(\d+)(CE|PE)$/, '$1 $2 $3')).join(' / ');
+const plural = (c, w) => `${c} ${w}${c === 1 ? '' : 's'}`;
+const WHY = {TRAIL_SL:'Trailing stop hit', BOOK_PROFIT:'You took the profit', BOOK_LOSS:'You cut the loss', MANUAL_CLOSE:'You closed it', MANUAL_SQUARE_OFF:'You closed everything',
+  SQUARE_OFF:'End of day', STRADDLE_EOD:'End of day', EXPIRY_DAY_EXIT:'Expiry day exit', EXPIRY_DAY_1400:'Expiry day exit', PARTIAL_TP:'Took part of the profit', SL_SKIP_EMERGENCY:'Emergency stop',
+  SPREAD_NET_SL:'Spread hit its loss limit', SPREAD_NET_TP:'Spread hit its target', SPREAD_TIME_TP:'Spread took its profit', THETA_TARGET_70PCT:'70% of premium earned', SIGNAL_EXIT:'Signal reversed',
+  STRADDLE_LEG_SL:'Straddle leg stopped', STRADDLE_COMBINED_TP:'Straddle hit its target', DELTA_ABANDON:'Little chance left', DELTA_DEEP_ITM_TP:'Took profit', DELTA_DEEP_OTM_TP:'Took profit'};
+const why = r => esc(WHY[r] || words(r));
+const contract = s => String(s || '').split('/').map(x => x.replace(/^(BANKNIFTY|FINNIFTY|MIDCPNIFTY|NIFTY|SENSEX)(\d+)(CE|PE)$/, '$1 $2 $3')).join(' / ').replace(/^(\S+) (\d+) (CE|PE) \/ \1 (\d+) \3$/, '$1 $2/$4 $3');
 const held = (a, b) => { const m = Math.floor((new Date(b) - new Date(a)) / 6e4); return !(m >= 0) ? '' : m >= 60 ? `${Math.floor(m/60)}h ${m%60}m` : `${m}m`; };
 const side = d => d === 'LONG' ? 'Bought' : d === 'SHORT_SPREAD' ? 'Spread' : 'Sold';
 const empty = (title, text) => `<div class="empty"><b>${title}</b>${text}</div>`;
@@ -277,7 +296,7 @@ function attention() {
   const open = S.market_status === 'OPEN';
   if (offline) out.push(['down', 'Offline', '<b>The bot is not responding.</b> The figures below are from the last update.']);
   if (h != null && h <= 0) out.push(['down', 'Expired', '<b>The Dhan token is missing or has expired.</b> Create a new one at web.dhan.co, save it in .env, then restart the bot.']);
-  else if (h < 4) out.push(['warn', 'Soon', `<b>The Dhan token expires in ${Math.floor(h)}h ${Math.floor(h % 1 * 60)}m.</b> Create a new one at web.dhan.co.`]);
+  else if (h * 36e5 < new Date(S.next_session + 'T15:30:00+05:30') - new Date(S.server_time)) out.push(['warn', 'Soon', `<b>The Dhan token expires in ${Math.floor(h)}h ${Math.floor(h % 1 * 60)}m.</b> The next session needs a new one from web.dhan.co.`]);
   if (r.bot_killed) out.push(['down', 'Stopped', '<b>The daily loss limit was hit.</b> No new trades until the next trading day.']);
   if (!Object.values(S.index_prices || {}).some(v => v > 0))
     out.push([open ? 'down' : 'warn', 'No feed', '<b>No live prices from Dhan.</b> Signals fall back to Yahoo, 15 to 20 minutes late. Live prices need an active Dhan Data API plan.']);
@@ -286,15 +305,41 @@ function attention() {
   return out.length ? `<ul class="notes">${out.map(([t, k, m]) => `<li><span class="tag ${t}">${k}</span><span class="sec">${m}</span></li>`).join('')}</ul>` : '';
 }
 
-function posTable(list) {
-  if (!list.length) return empty('No open positions', S.market_status === 'OPEN' ? 'The bot is watching for a setup.' : 'The bot trades when the market opens at 09:15.');
-  return `<div class="scroll"><table><thead><tr><th>Contract</th><th>Side</th><th class="r">Entry</th><th class="r">Now</th><th class="r">P&amp;L</th></tr></thead><tbody>${list.map(p =>
-    `<tr><td>${esc(contract(p.symbol))}</td><td>${p.is_spread ? 'Spread' : side(p.direction)}</td><td class="r">${rs(p.entry)}</td><td class="r">${rs(p.current)}</td><td class="r">${pl(p.pnl)}</td></tr>`).join('')}</tbody></table></div>`;
+const SETUP = {BUY_CE:'Buy call', BUY_PE:'Buy put', SELL_CE:'Sell call', SELL_PE:'Sell put', SELL_CE_SPREAD:'Call credit spread', SELL_PE_SPREAD:'Put credit spread', SELL_STRADDLE:'Short straddle'};
+const setup = s => esc(SETUP[s] || words(s));
+const outcome = s => { const st = String(s.execution_status || ''); return st.startsWith('BLOCKED') ? 'Skipped: ' + words(st.replace(/^BLOCKED_?/, '') || 'blocked').toLowerCase() : words(st || 'Seen'); };
+
+function posCard(p) {
+  const id = esc(p.security_id), dir = p.direction === 'LONG' ? 1 : -1, cash = v => pnl((v - p.entry) * p.quantity * dir, 0);
+  const pts = [p.sl, p.entry, p.current, p.tp].filter(v => v > 0), lo = Math.min(...pts), span = Math.max(...pts) - lo || 1;
+  /* Stop is always on the left, target on the right, whichever way the trade profits */
+  const at = v => { const x = (v - lo) / span * 96; return 2 + (dir > 0 ? x : 96 - x); };
+  return `<article class="panel pos"><header><b>${esc(contract(p.symbol))}</b><span class="tag">${p.is_spread ? 'Credit spread' : side(p.direction)}</span>
+    <span class="muted">Open ${held(p.entry_time, S.server_time)}</span><span class="pl">${pl(p.pnl)}</span></header>
+    <div><div class="range" aria-hidden="true">${p.sl > 0 ? `<i style="left:${at(p.sl)}%;background:var(--down)"></i>` : ''}<i style="left:${at(p.entry)}%;background:var(--ink-3)"></i>${p.tp > 0 ? `<i style="left:${at(p.tp)}%;background:var(--up)"></i>` : ''}${p.current > 0 ? `<i class="now" style="left:${at(p.current)}%"></i>` : ''}</div>
+    <div class="ends"><span>Stop <b>${p.sl > 0 ? rs(p.sl) : 'not set'}</b>${p.sl > 0 && !p.is_spread ? ` (${cash(p.sl)})` : ''}</span><span>Bought at <b>${rs(p.entry)}</b>, now <b>${rs(p.current)}</b></span><span>Target <b>${p.tp > 0 ? rs(p.tp) : 'not set'}</b>${p.tp > 0 && !p.is_spread ? ` (${cash(p.tp)})` : ''}</span></div></div>
+    ${p.is_spread ? `<p class="sec">The most this spread can lose is <b class="num">${rs(p.max_loss * p.quantity, 0)}</b>.</p>` : ''}
+    <div class="row foot"><details data-id="${id}"${opened.has(String(p.security_id)) ? ' open' : ''}><summary id="sum-${id}">Change stop or target</summary>
+      <div class="row"><label class="row">Stop <input type="number" step="0.05" min="0.05" id="sl-${id}" value="${p.sl > 0 ? p.sl.toFixed(2) : ''}"></label><button class="btn" data-act="sl" data-id="${id}">Save stop</button>
+      <label class="row">Target <input type="number" step="0.05" min="0.05" id="tp-${id}" value="${p.tp > 0 ? p.tp.toFixed(2) : ''}"></label><button class="btn" data-act="tp" data-id="${id}">Save target</button></div>
+      <div class="keys"><span>Quantity <b>${p.quantity}</b></span>${p.expiry ? `<span>Expires <b>${day(p.expiry)}</b></span>` : ''}${p.is_spread ? `<span>Hedge <b>${esc(contract(p.hedge_trade_symbol))}</b></span><span>Credit <b>${rs(p.net_credit)}</b></span>` : ''}${p.delta != null ? `<span>Delta <b>${n(p.delta, 3)}</b></span><span>Theta <b>${n(p.theta)}</b></span><span>Vega <b>${n(p.vega)}</b></span>` : ''}</div></details>
+      <button class="btn danger" data-act="close" data-id="${id}" data-win="${p.pnl >= 0 ? 1 : ''}">Close trade</button></div></article>`.replace('Bought at', dir > 0 ? 'Bought at' : 'Sold at');
 }
-function sigTable(list) {
-  if (!list.length) return empty('No signals today', 'Each setup the bot scores will be listed here.');
-  return `<div class="scroll"><table><thead><tr><th>Setup</th><th>Index</th><th>Confidence</th><th class="r">Score</th></tr></thead><tbody>${list.map(s =>
-    `<tr><td>${esc(words(s.side).replace(/ ce/, ' CE').replace(/ pe/, ' PE'))}</td><td>${esc(s.symbol)}</td><td>${esc(words(s.confidence))}</td><td class="r">${n(s.score, 0)}</td></tr>`).join('')}</tbody></table></div>`;
+
+/* Entries and exits for one day, newest first */
+function activity(date) {
+  const ev = [];
+  (P?.trades || []).filter(t => t.exit_time.slice(0, 10) === date).forEach(t => ev.push([t.exit_time, `Closed ${esc(contract(t.symbol))}`, why(t.exit_reason), pl(t.pnl)]));
+  (S.positions || []).filter(p => String(p.entry_time).slice(0, 10) === date).forEach(p => ev.push([p.entry_time, `Opened ${esc(contract(p.symbol))}`, `${p.is_spread ? 'Credit spread' : side(p.direction)} at ${rs(p.entry)}`, '<span class="muted">Open</span>']));
+  return ev.sort((a, b) => b[0].localeCompare(a[0]));
+}
+function headline() {
+  const pos = S.positions || [], u = S.stats?.unrealised || 0, next = `${longDay(S.next_session)} at 09:15`;
+  if (offline) return ['The bot is not responding', 'These figures are from its last update.'];
+  if (pos.length) return [`${u < 0 ? 'Down' : 'Up'} ${rs(Math.abs(u), 0)} on ${plural(pos.length, 'open trade')}`, S.market_status === 'OPEN' ? 'The bot is managing the stops and targets.' : `The market is closed. It opens ${next}.`];
+  if (S.risk_metrics?.bot_killed) return ['Trading has stopped for today', 'The daily loss limit was hit.'];
+  if (S.market_status === 'OPEN') return ['Watching for a trade', `Nothing is open. The bot is scanning ${esc((S.watching || []).join(', '))}.`];
+  return ['Nothing is open', `The bot is running. The market opens ${next}.`];
 }
 function reconcile() {
   const r = P?.reconciliation; if (!r) return '';
@@ -307,56 +352,45 @@ function reconcile() {
 
 const VIEWS = {
   overview() {
-    const w = S.wallet || {}, t = S.stats || {}, r = S.risk_metrics || {}, sum = P?.summary || {};
-    const total = (w.balance || 0) - (w.starting_capital || 0), pos = S.positions || [];
-    const used = Math.min(r.daily_loss_used_pct || 0, 100);
-    return `${attention()}
-    <div class="panel account"><div><h2>Account balance</h2><div class="balance">${rs(w.balance)}</div>
-      <p class="sec">${pl(total)} since ${rs(w.starting_capital, 0)}</p>
-      ${facts([['Today', pl((t.total_pnl || 0) + (t.unrealised || 0))], ['Open positions', pl(t.unrealised)], ['In trades', rs(w.in_trade)], ['Free to use', rs(w.available)]])}
-      </div><div>${chart()}</div></div>
+    const w = S.wallet || {}, t = S.stats || {}, r = S.risk_metrics || {}, pos = S.positions || [], today = S.server_time.slice(0, 10);
+    const total = (w.balance || 0) - (w.starting_capital || 0), used = Math.min(r.daily_loss_used_pct || 0, 100);
+    const days = Object.entries(P?.by_day || {}).sort((a, b) => b[0].localeCompare(a[0])), prev = days.find(([d]) => d < today);
+    const month = days.filter(([d]) => d.slice(0, 7) === today.slice(0, 7)).reduce((a, [, g]) => ({count:a.count + g.count, wins:a.wins + g.wins, pnl:a.pnl + g.pnl}), {count:0, wins:0, pnl:0});
+    const won = g => g.count ? `${plural(g.count, 'trade')}, ${g.wins} won` : 'No trades';
+    const [title, text] = headline(), now = activity(today), shown = now.length ? now : prev ? activity(prev[0]) : [];
+    const sigs = (S.signals || []).slice(-5).reverse();
+    return `<div class="hello"><h1>${title}</h1><p class="sec">${text}</p></div>${attention()}
+    ${strip([['Today', pl((t.total_pnl || 0) + (t.unrealised || 0), 0), pos.length || t.total_trades ? `${pos.length} open, ${t.total_trades || 0} closed` : 'No trades'],
+      prev ? [`Last traded, ${day(prev[0])}`, pl(prev[1].pnl, 0), won(prev[1])] : ['Last trading day', '–', 'No trades'],
+      ['This month', pl(month.pnl, 0), won(month)], ['Since you started', pl(total, 0), `From ${rs(w.starting_capital, 0)}`]])}
+    ${pos.length ? `<section><div class="head"><h2>Open trades</h2>${pos.length > 1 ? `<button class="btn danger" data-act="closeAll">Close all ${pos.length}</button>` : ''}</div>${pos.map(posCard).join('')}</section>` : ''}
+    <section><div class="head"><h2>Balance</h2><span class="num"><b>${rs(w.balance)}</b>${w.in_trade > 0 ? ` <span class="muted">${rs(w.in_trade, 0)} in trades</span>` : ''}</span></div><div class="panel">${chart()}</div></section>
     <div class="two">
-      <section><h2>Open positions</h2><div class="panel flush">${posTable(pos)}</div></section>
-      <section><h2>Latest signals</h2><div class="panel flush">${sigTable((S.signals || []).slice(-6).reverse())}</div></section>
-      <section><h2>Results by index</h2>${bars(P?.by_index, {label: k => k})}</section>
-      <section><h2>Today’s limits</h2><div class="panel"><div class="row" style="justify-content:space-between;margin-bottom:8px"><span class="sec">Daily loss used</span><b class="num">${n(used, 0)}%</b></div>
+      <section><h2>${now.length || !prev ? 'What happened today' : `What happened on ${longDay(prev[0])}`}</h2><div class="panel flush">${shown.length ? `<ul class="log">${shown.slice(0, 8).map(e => `<li><time>${e[0].slice(11, 16)}</time><div>${e[1]}<small>${e[2]}</small></div>${e[3]}</li>`).join('')}</ul>${shown.length > 8 ? '<button class="more" data-act="trades">See all trades</button>' : ''}` : empty('Nothing yet', 'Each trade the bot opens or closes shows up here.')}</div></section>
+      <div class="stack"><section><h2>Today’s safety limits</h2><div class="panel"><div class="row" style="justify-content:space-between;margin-bottom:8px"><span class="sec">Loss limit used</span><b class="num">${n(used, 0)}% of ${rs(r.max_daily_loss, 0)}</b></div>
         <div class="meter"><i class="${used >= 80 ? 'down' : used >= 50 ? 'warn' : ''}" style="width:${used}%"></i></div>
-        <div style="margin-top:16px">${facts([['Loss limit', rs(r.max_daily_loss, 0)], ['Trades', `${r.trades_today || 0} of ${r.max_daily_trades ?? '–'}`], ['Open at once', `${pos.length} of ${r.max_concurrent ?? '–'}`], ['All-time win rate', `${n(sum.win_rate, 0)}%`]])}</div></div></section>
+        <p class="muted" style="margin-top:12px">${r.trades_today || 0} of ${r.max_daily_trades ?? '–'} trades used. The bot stops by itself at either limit.</p></div></section>
+      <section><h2>Setups the bot looked at</h2><div class="panel flush">${sigs.length ? `<ul class="log">${sigs.map(s => `<li><div>${esc(s.symbol)}: ${setup(s.side)}<small>${esc(outcome(s))}</small></div><span class="muted num">Score ${n(s.score, 0)}</span></li>`).join('')}</ul>` : empty('None today', 'Setups appear while the market is open.')}</div></section></div>
     </div>`;
   },
 
-  positions() {
-    const list = S.positions || [];
-    if (!list.length) return head('Positions') + `<div class="panel flush">${posTable(list)}</div>`;
-    return head('Positions', `<button class="btn danger" data-act="closeAll">Close all ${list.length}</button>`) + list.map(p => {
-      const pts = [p.sl, p.entry, p.current, p.tp].filter(v => v > 0), lo = Math.min(...pts), span = Math.max(...pts) - lo || 1;
-      const at = v => 2 + (v - lo) / span * 96, id = esc(p.security_id);
-      return `<article class="panel pos"><header><b>${esc(contract(p.symbol))}</b><span class="tag">${p.is_spread ? 'Credit spread' : side(p.direction)}</span>
-        <span class="muted">${p.quantity} qty${p.expiry ? `, expires ${day(p.expiry)}` : ''}, held ${held(p.entry_time, S.server_time)}</span><span class="pl">${pl(p.pnl)}</span></header>
-        ${p.is_spread ? `<div class="keys"><span>Hedge <b>${esc(contract(p.hedge_trade_symbol))}</b></span><span>Hedge price <b>${rs(p.hedge_entry_price)} → ${rs(p.hedge_current_price)}</b></span><span>Credit <b>${rs(p.net_credit)}</b></span><span>Most it can lose <b>${rs(p.max_loss * p.quantity, 0)}</b></span></div>` : ''}
-        <div><div class="range" aria-hidden="true">${p.sl > 0 ? `<i style="left:${at(p.sl)}%;background:var(--down)"></i>` : ''}<i style="left:${at(p.entry)}%;background:var(--ink-3)"></i>${p.tp > 0 ? `<i style="left:${at(p.tp)}%;background:var(--up)"></i>` : ''}${p.current > 0 ? `<i class="now" style="left:${at(p.current)}%"></i>` : ''}</div></div>
-        <div class="keys"><span>Stop <b>${p.sl > 0 ? rs(p.sl) : 'Not set'}</b></span><span>Entry <b>${rs(p.entry)}</b></span><span>Now <b>${rs(p.current)}</b></span><span>Target <b>${p.tp > 0 ? rs(p.tp) : 'Not set'}</b></span>
-        ${p.delta != null ? `<span>Delta <b>${n(p.delta, 3)}</b></span><span>Theta <b>${n(p.theta)}</b></span><span>Vega <b>${n(p.vega)}</b></span>` : ''}</div>
-        <div class="row"><label class="row">Stop <input type="number" step="0.05" min="0.05" id="sl-${id}" value="${p.sl > 0 ? p.sl.toFixed(2) : ''}"></label><button class="btn" data-act="sl" data-id="${id}">Save stop</button>
-        <label class="row">Target <input type="number" step="0.05" min="0.05" id="tp-${id}" value="${p.tp > 0 ? p.tp.toFixed(2) : ''}"></label><button class="btn" data-act="tp" data-id="${id}">Save target</button>
-        <button class="btn danger" style="margin-left:auto" data-act="close" data-id="${id}" data-win="${p.pnl >= 0 ? 1 : ''}">Close position</button></div></article>`;
-    }).join('');
-  },
-
   trades() {
-    const list = P?.trades || [], notes = P?.notes || {};
-    if (!list.length) return head('Trades') + `<div class="panel flush">${empty('No trades yet', 'Every exit is saved here, across all days.')}</div>`;
-    return head('Trades', '<a class="btn" href="/api/export_csv">Export CSV</a>') + `<div class="panel flush"><div class="scroll"><table><thead><tr><th>Closed</th><th>Contract</th><th>Side</th><th class="r">Qty</th><th class="r">Entry</th><th class="r">Exit</th><th class="r">P&amp;L</th><th class="r">Balance</th><th>Why it closed</th><th>Held</th><th>Note</th></tr></thead><tbody>${list.map(t => {
+    const all = P?.trades || [], notes = P?.notes || {};
+    if (!all.length) return head('Trades') + `<div class="panel flush">${empty('No trades yet', 'Every exit is saved here, across all days.')}</div>`;
+    const list = all.filter(t => filter === 'all' || (filter === 'won' ? t.pnl > 0 : t.pnl < 0)), groups = {};
+    [...list].sort((a, b) => b.exit_time.localeCompare(a.exit_time)).forEach(t => (groups[t.exit_time.slice(0, 10)] ??= []).push(t));
+    return head('Trades', `<div class="row"><div class="seg">${[['all','All'],['won','Won'],['lost','Lost']].map(([k, l]) => `<button data-act="filter" data-id="${k}" aria-pressed="${k === filter}">${l}</button>`).join('')}</div><a class="btn" href="/api/export_csv">Export CSV</a></div>`) +
+    Object.entries(groups).map(([d, g]) => `<section><div class="head"><h2>${longDay(d)}</h2><span><span class="muted">${plural(g.length, 'trade')}</span> <b>${pl(g.reduce((a, t) => a + t.pnl, 0))}</b></span></div><div class="panel flush"><div class="scroll"><table class="trades"><thead><tr><th>Time</th><th>Contract</th><th class="r">P&amp;L</th><th>Why it closed</th><th>Entry to exit</th><th>Held</th><th>Note</th></tr></thead><tbody>${g.map(t => {
       const k = t.symbol + '_' + t.exit_time;
-      return `<tr><td class="sec">${stamp(t.exit_time)}</td><td>${esc(contract(t.symbol))}</td><td>${side(t.direction)}</td><td class="r">${t.quantity}</td><td class="r">${rs(t.entry_price)}</td><td class="r">${rs(t.exit_price)}</td><td class="r">${pl(t.pnl)}</td><td class="r sec">${rs(t.balance_after)}</td><td class="sec">${esc(words(t.exit_reason))}</td><td class="sec">${held(t.entry_time, t.exit_time)}</td><td><input data-note="${esc(k)}" aria-label="Note for ${esc(contract(t.symbol))}" placeholder="Add a note" value="${esc(notes[k])}"></td></tr>`;
-    }).join('')}</tbody></table></div></div>`;
+      return `<tr><td class="sec">${t.exit_time.slice(11, 16)}</td><td>${esc(contract(t.symbol))}<small>${side(t.direction)}, ${t.quantity} qty</small></td><td class="r"><b>${pl(t.pnl)}</b></td><td>${why(t.exit_reason)}</td><td class="sec">${rs(t.entry_price)} to ${rs(t.exit_price)}</td><td class="sec">${held(t.entry_time, t.exit_time)}</td><td><input data-note="${esc(k)}" aria-label="Note for ${esc(contract(t.symbol))}" placeholder="Add a note" value="${esc(notes[k])}"></td></tr>`;
+    }).join('')}</tbody></table></div></div></section>`).join('');
   },
 
   signals() {
     const list = [...(S.signals || [])].reverse();
-    if (!list.length) return head('Signals') + `<div class="panel flush">${sigTable(list)}</div>`;
+    if (!list.length) return head('Signals') + `<div class="panel flush">${empty('No signals today', 'Each setup the bot scores will be listed here.')}</div>`;
     return head('Signals') + `<div class="panel flush"><div class="scroll"><table><thead><tr><th>Setup</th><th>Index</th><th class="r">Score</th><th>Confidence</th><th class="r">ADX</th><th class="r">RSI</th><th>VWAP</th><th>SuperTrend</th><th>Regime</th><th>Outcome</th></tr></thead><tbody>${list.map(s =>
-      `<tr><td>${esc(words(s.side).replace(/ ce/, ' CE').replace(/ pe/, ' PE'))}</td><td>${esc(s.symbol)}</td><td class="r">${n(s.score, 0)}</td><td>${esc(words(s.confidence))}</td><td class="r">${n(s.adx, 1)}</td><td class="r">${n(s.rsi, 1)}</td><td>${esc(words(s.vwap_position))}</td><td>${esc(words(s.supertrend_dir))}</td><td>${esc(words(s.volatility_regime))}</td><td class="sec">${esc(words(s.execution_status))}${s.status_reason ? `: ${esc(s.status_reason)}` : ''}</td></tr>`).join('')}</tbody></table></div></div>`;
+      `<tr><td>${setup(s.side)}</td><td>${esc(s.symbol)}</td><td class="r">${n(s.score, 0)}</td><td>${esc(words(s.confidence))}</td><td class="r">${n(s.adx, 1)}</td><td class="r">${n(s.rsi, 1)}</td><td>${esc(words(s.vwap_position))}</td><td>${esc(words(s.supertrend_dir))}</td><td>${esc(words(s.volatility_regime))}</td><td class="sec">${esc(outcome(s))}${s.status_reason ? `: ${esc(s.status_reason)}` : ''}</td></tr>`).join('')}</tbody></table></div></div>`;
   },
 
   chain() {
@@ -385,7 +419,7 @@ const VIEWS = {
     `<div class="panel row" style="align-items:baseline"><b>${edge == null ? 'Not enough trades to judge the edge.' : edge > .95 ? 'The results are unlikely to be luck.' : 'No proven edge yet.'}</b><span class="sec">${edge == null ? '' : `The chance these saved trades beat a lucky strategy is ${n(edge * 100, 0)}%. Look for 95% before using real money.`}</span></div>
     <div class="two"><section><h2>By strategy</h2>${bars(P.by_strategy, {label: k => k})}</section><section><h2>By index</h2>${bars(P.by_index, {label: k => k})}</section>
       <section><h2>By entry hour</h2>${bars(P.by_hour, {label: k => `${k}:00`, order: (a, b) => a[0] - b[0]})}</section><section><h2>By day</h2>${bars(P.by_day, {label: day, order: (a, b) => a[0].localeCompare(b[0])})}</section>
-      <section><h2>By exit reason</h2>${bars(P.by_reason)}</section><section><h2>How the balance adds up</h2>${reconcile()}</section></div>`;
+      <section><h2>By exit reason</h2>${bars(P.by_reason, {label: k => WHY[k] || words(k)})}</section><section><h2>How the balance adds up</h2>${reconcile()}</section></div>`;
   },
 
   reverse() {
@@ -455,7 +489,8 @@ function paint(force) {
 function chrome() {
   const pos = (S?.positions || []).length;
   $('nav').querySelectorAll('button').forEach(b => { b.dataset.view === view ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current');
-    if (b.dataset.view === 'positions') b.querySelector('.count').textContent = pos || ''; });
+    if (b.dataset.view === 'overview') b.querySelector('.count').textContent = pos ? `${pos} open` : ''; });
+  $('more').setAttribute('aria-expanded', more); $('extra').hidden = !more;
   if (!S) return;
   $('idx').innerHTML = Object.entries(S.index_prices || {}).map(([k, v]) => `<div><span>${esc(k)}</span><b>${v > 0 ? n(v) : '–'}</b></div>`).join('');
   const m = {OPEN:['up','Market open'], 'PRE-MARKET':['warn','Opens 09:15'], CLOSING:['warn','Market closing'], CLOSED:['','Market closed']}[S.market_status] || ['', S.market_status];
@@ -465,7 +500,7 @@ function chrome() {
 }
 function clock() { const c = $('clock'); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', {timeZone:'Asia/Kolkata'}) + ' IST'; }
 function toast(msg) { const t = $('toast'); t.className = 'toast'; t.textContent = msg; clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; t.textContent = ''; }, 4000); }
-function go(v) { if (!VIEWS[v]) return; view = v; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); }
+function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); }
 
 /* Data */
 async function getJson(url, opts) { const r = await fetch(url, opts); if (!r.ok) throw new Error(`Server error ${r.status}`); return r.json(); }
@@ -510,14 +545,18 @@ const ACT = {
   closeAll: b => confirmed(b) && run(b, '/api/close_all', {}, d => `Closed ${d.closed.length} position${d.closed.length === 1 ? '' : 's'}`),
   sl: b => price(b, 'sl', '/api/modify_sl', 'new_sl', 'Stop'), tp: b => price(b, 'tp', '/api/modify_tp', 'new_tp', 'Target'),
   chain: b => loadChain(b.dataset.id),
+  filter: b => { filter = b.dataset.id; paint(true); },
+  trades: () => { location.hash = 'trades'; },
   review: async () => { review.loading = true; paint(true); try { review.data = await getJson('/api/reverse_engine'); } catch (e) { toast(`Review failed: ${e.message}`); } review.loading = false; if (view === 'reverse') paint(true); },
   notify: async () => { if (!('Notification' in window)) return toast('This browser does not support alerts'); toast(await Notification.requestPermission() === 'granted' ? 'Alerts are on for open P&L moves of ₹500 or more' : 'Alerts are blocked in your browser settings'); },
 };
 function price(b, k, url, field, label) { const v = parseFloat($(`${k}-${b.dataset.id}`).value); if (!(v > 0)) return toast(`${label} must be above zero`); run(b, url, {security_id:b.dataset.id, [field]:v}, () => `${label} set to ${rs(v)}`); }
 
-$('nav').innerHTML = NAV.map(g => `<div>${g.map(([id, l]) => `<button data-view="${id}">${l}<span class="count"></span></button>`).join('')}</div>`).join('');
-$('nav').onclick = e => { const b = e.target.closest('button'); if (b) { history.replaceState(null, '', '#' + b.dataset.view); go(b.dataset.view); } };
+const navButtons = g => g.map(([id, l]) => `<button data-view="${id}">${l}<span class="count"></span></button>`).join('');
+$('nav').innerHTML = `<div>${navButtons(NAV)}<button id="more" aria-controls="extra">More</button></div><div id="extra">${navButtons(MORE)}</div>`;
+$('nav').onclick = e => { const b = e.target.closest('button'); if (b?.id === 'more') { more = !more; return chrome(); } if (b) { history.replaceState(null, '', '#' + b.dataset.view); go(b.dataset.view); } };
 $('view').addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (b) ACT[b.dataset.act](b); });
+$('view').addEventListener('toggle', e => { const id = e.target.dataset.id; if (id) e.target.open ? opened.add(id) : opened.delete(id); }, true);
 $('view').addEventListener('change', e => {
   if (e.target.id === 'expiry') loadChain(chain.ul, e.target.value);
   const key = e.target.dataset.note;
@@ -527,6 +566,7 @@ addEventListener('hashchange', () => go(location.hash.slice(1)));
 addEventListener('resize', drawChart);
 setInterval(clock, 1000);
 if (VIEWS[location.hash.slice(1)]) view = location.hash.slice(1);
+more = MORE.some(([id]) => id === view);
 chrome(); poll();
 })();
 </script>

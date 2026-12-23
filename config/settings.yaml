@@ -27,7 +27,7 @@ strategy:
   default_qty_lots: 1           # conservative: 1 lot per trade, scale up on winners
 
 webhook:
-  host: "0.0.0.0"
+  host: "127.0.0.1"             # this computer only; the dashboard can close trades
   port: 8000
   secret: "${TV_WEBHOOK_SECRET}"
 

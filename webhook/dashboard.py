@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -142,6 +142,18 @@ def _market_status() -> str:
     return "CLOSED"
 
 
+def _next_session() -> str:
+    """Date of the current or next trading session."""
+    now = datetime.now(IST)
+    day = now.date()
+    if now.hour * 60 + now.minute >= 930:
+        day += timedelta(days=1)
+    calendar = _bot.get("calendar")
+    while day.weekday() >= 5 or (calendar and not calendar.is_trading_day(day)):
+        day += timedelta(days=1)
+    return day.isoformat()
+
+
 def _token_hours_remaining() -> float:
     import base64 as _b64, os as _os, time as _time
     tok = _os.environ.get("DHAN_ACCESS_TOKEN", "")
@@ -200,6 +212,7 @@ async def api_state():
         },
         "memory": idx.get("memory", {}),
         "market_status": _market_status(),
+        "next_session": _next_session(),
         "server_time": datetime.now(IST).isoformat(),
         "token_hours_remaining": _token_hours_remaining(),
         "trade_notes": notes,
