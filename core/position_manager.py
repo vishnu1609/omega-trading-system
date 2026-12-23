@@ -129,6 +129,7 @@ class ClosedTrade:
     entry_time: datetime
     exit_time: datetime = field(default_factory=lambda: datetime.now(_IST))
     exit_reason: str = ""
+    is_spread: bool = False
 
 
 class PositionManager:
@@ -237,10 +238,22 @@ class PositionManager:
             pnl=round(pnl, 2),
             entry_time=pos.entry_time,
             exit_reason=reason,
+            is_spread=pos.is_spread,
         )
         self._closed.append(trade)
         log.info("POSITION CLOSED: %s %s %s pnl=%.2f reason=%s",
                  pos.direction, pos.option_type, pos.symbol, pnl, reason)
+        return trade
+
+    def record_partial_exit(self, pos: Position, quantity: int, exit_price: float,
+                            reason: str) -> ClosedTrade:
+        """Book realised P&L for part of a position that stays open."""
+        diff = exit_price - pos.entry_price if pos.is_long else pos.entry_price - exit_price
+        trade = ClosedTrade(
+            symbol=pos.symbol, option_type=pos.option_type, direction=pos.direction,
+            quantity=quantity, entry_price=pos.entry_price, exit_price=exit_price,
+            pnl=round(diff * quantity, 2), entry_time=pos.entry_time, exit_reason=reason)
+        self._closed.append(trade)
         return trade
 
     def close_all(self, reason: str = "SQUARE_OFF") -> list[ClosedTrade]:

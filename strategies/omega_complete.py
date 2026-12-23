@@ -102,7 +102,7 @@ SHORT_DYNAMIC_SLTP_LEVELS = {
 # Per-underlying spread config: strike width, OTM steps, min credit per share
 # Research: wider wings = higher net credit, better R:R
 SPREAD_CONFIG = {
-    "NIFTY": {"sell_otm": 4, "hedge_otm": 8, "width_target": 200, "MIN_CREDIT": 15.0, "sell_delta": 0.20},
+    "NIFTY": {"sell_otm": 3, "hedge_otm": 5, "width_target": 100, "MIN_CREDIT": 12.0, "sell_delta": 0.20},
     "BANKNIFTY": {"sell_otm": 3, "hedge_otm": 6, "width_target": 200, "MIN_CREDIT": 20.0, "sell_delta": 0.18},
     "SENSEX": {"sell_otm": 4, "hedge_otm": 8, "width_target": 200, "MIN_CREDIT": 12.0, "sell_delta": 0.20},
     "FINNIFTY": {"sell_otm": 4, "hedge_otm": 8, "width_target": 200, "MIN_CREDIT": 12.0, "sell_delta": 0.20},
@@ -2356,10 +2356,26 @@ class OmegaStrategy:
             else (pos.entry_price - price) * exit_qty
         pos.quantity -= exit_qty
         pos.partial_exit_done = True
+        trade = self.pm.record_partial_exit(pos, exit_qty, price, "PARTIAL_TP")
 
+        if self.guardrails:
+            self.guardrails.release_allocation(pos.symbol, pos.entry_price * exit_qty)
         if self.wallet:
             margin_released = pos.entry_price * exit_qty
             self.wallet.release_margin(margin_released, pnl, pos.symbol, "PARTIAL_TP")
+
+        try:
+            OmegaDB.get().record_trade(
+                symbol=trade.symbol, direction=trade.direction,
+                option_type=trade.option_type, quantity=trade.quantity,
+                entry_price=trade.entry_price, exit_price=trade.exit_price,
+                pnl=trade.pnl, entry_time=trade.entry_time.isoformat(),
+                exit_time=trade.exit_time.isoformat(),
+                exit_reason=trade.exit_reason, strategy=pos.strategy,
+                balance_after=self.wallet.balance if self.wallet else 0,
+                signal_confidence=pos.confidence)
+        except Exception as e:
+            log.warning("DB partial exit record failed: %s", e)
 
         self.tg.sl_hit(pos.symbol, round(pnl, 2), reason="PARTIAL_TP",
                        entry=pos.entry_price, exit_price=price,
@@ -2378,6 +2394,24 @@ class OmegaStrategy:
         else:
             gap_pct = (ltp - active_sl) / active_sl * 100 if active_sl > 0 else 0
             return ltp > active_sl and gap_pct > 3.0
+
+    def close_manually(self, pos: Position, reason: str) -> float:
+        """Close one position from the dashboard. Returns the exit price used."""
+        ltp = self.live_feed.get_ltp(pos.security_id, pos.exchange_segment) if self.live_feed else 0
+        if ltp <= 0:
+            ltp = self.broker.get_ltp(pos.security_id, pos.exchange_segment)
+        if ltp <= 0:
+            ltp = pos.current_price if pos.current_price > 0 else pos.entry_price
+        if pos.sl_order_id:
+            try:
+                self.broker.cancel_order(pos.sl_order_id)
+            except Exception as e:
+                log.warning("SL order cancel failed for %s: %s", pos.symbol, e)
+        if pos.is_spread:
+            self._exit_spread(pos, ltp, reason)
+        else:
+            self._exit_position(pos, ltp, reason)
+        return ltp
 
     def square_off_all(self) -> None:
         if not self.pm.open_positions:

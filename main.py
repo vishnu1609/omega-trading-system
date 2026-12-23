@@ -182,6 +182,7 @@ def main() -> None:
                     if datetime.fromisoformat(t["exit_time"]).tzinfo is None
                     else datetime.fromisoformat(t["exit_time"]),
                 exit_reason=t.get("exit_reason", ""),
+                is_spread=t["direction"] == "SHORT_SPREAD",
             )
             pm._closed.append(ct)
         if pm._closed:
@@ -421,6 +422,7 @@ def main() -> None:
 
         calendar = MarketCalendar(base_path=base_path)
         sig_gen.set_calendar(calendar)
+        register_bot(calendar=calendar)
         status = calendar.market_status()
         log.info("Market status: %s | Next trading day: %s",
                  status["status"], status["next_trading_day"])

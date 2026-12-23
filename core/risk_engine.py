@@ -368,6 +368,12 @@ class RiskEngine:
             "consecutive_losses": self.pm.consecutive_losses,
             "risk_zone": risk_of_ruin_zone,
             "bot_killed": self._bot_killed,
+            "max_daily_loss": self.max_daily_loss,
+            "max_weekly_loss": self.max_weekly_loss,
+            "max_concurrent": self.max_concurrent,
+            "cooldown_after_losses": self.cooldown_after_losses,
+            "cooldown_minutes": self.cooldown_minutes,
+            "square_off_time": self.square_off_time.strftime("%H:%M"),
         }
 
     def compute_r_multiple(self, entry_price: float, exit_price: float,

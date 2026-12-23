@@ -107,7 +107,7 @@ def generate_daily_report(closed_trades, signals_log: list[dict],
         premium = getattr(t, "entry_price", 100)
         qty = getattr(t, "quantity", 65)
         legs = 2 if getattr(t, "is_spread", False) else 1
-        cost = compute_transaction_costs(premium, qty, is_sell=True, n_legs=legs)
+        cost = compute_transaction_costs(premium, qty, n_legs=legs)
         est_charges += cost["total"]
     est_real_pnl = realised_pnl - est_charges
     haircut_pnl = realised_pnl * 0.45
@@ -137,7 +137,7 @@ def save_daily_report(report: str, closed_trades, signals_log: list[dict]):
         premium = getattr(t, "entry_price", 100)
         qty = getattr(t, "quantity", 65)
         legs = 2 if getattr(t, "is_spread", False) else 1
-        cost = compute_transaction_costs(premium, qty, is_sell=True, n_legs=legs)
+        cost = compute_transaction_costs(premium, qty, n_legs=legs)
         est_charges += cost["total"]
     data = {
         "date": today,

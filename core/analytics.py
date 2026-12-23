@@ -10,6 +10,7 @@ import math
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from statistics import NormalDist
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 MEMORY_PATH = BASE_DIR / "data" / "omega_memory.json"
@@ -101,12 +102,12 @@ def load_trades() -> list[dict]:
     seen = set()
     merged = []
     for t in mem:
-        key = t.get("entry_time", "")
+        key = (t.get("entry_time", ""), t.get("exit_time", ""))
         if key not in seen:
             seen.add(key)
             merged.append(t)
     for t in db:
-        key = t.get("entry_time", "")
+        key = (t.get("entry_time", ""), t.get("exit_time", ""))
         if key not in seen:
             seen.add(key)
             merged.append(t)
@@ -189,9 +190,7 @@ def compute_analytics(trades: list[dict] | None = None) -> dict:
         kurtosis_excess = sum((p - mean_pnl) ** 4 for p in pnls) / (total * std_pnl ** 4) - 3.0
 
     # Estimated cost impact on total P&L
-    avg_premium = abs(mean_pnl) * 2 if mean_pnl != 0 else 100
-    est_cost_per_trade = compute_transaction_costs(avg_premium, 65, is_sell=True)["total"]
-    total_est_costs = round(est_cost_per_trade * total, 2)
+    total_est_costs = round(sum(_trade_cost(t) for t in trades), 2)
     cost_adjusted_pnl = round(sum(pnls) - total_est_costs, 2)
 
     # Streaks
@@ -334,7 +333,7 @@ def generate_report(analytics: dict | None = None) -> str:
         f"  Expectancy:      {o['expectancy']:+.2f} per trade",
         f"  Max Drawdown:    {o['max_drawdown']:.2f}",
         f"  Sharpe Ratio:    {o['sharpe_ratio']}",
-        f"  Deflated Sharpe: {o['deflated_sharpe']:.2%} (prob edge is real, >95% = good)",
+        f"  Deflated Sharpe: {o['deflated_sharpe']:.2%} (chance the edge is not luck, >95% = good)",
         f"  Skewness:        {o['skewness']}",
         f"  Excess Kurtosis: {o['kurtosis_excess']}",
         f"  Total PnL:       {o['total_pnl']:+.2f}",
@@ -395,25 +394,26 @@ def generate_report(analytics: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-def compute_transaction_costs(
-    premium: float,
-    quantity: int,
-    is_sell: bool = False,
-    n_legs: int = 1,
-) -> dict:
-    """Realistic NSE option transaction cost model (Nov 2026 rates).
+def _trade_cost(t: dict) -> float:
+    legs = 2 if t.get("direction") == "SHORT_SPREAD" else 1
+    return compute_transaction_costs(
+        t.get("entry_price") or 0, t.get("quantity") or 0, n_legs=legs)["total"]
 
-    Research: costs reduce naive backtest returns by 0.5-3% annually.
-    Must apply point-in-time rates: STT changed Oct 2024 and Apr 2026.
+
+def compute_transaction_costs(premium: float, quantity: int, n_legs: int = 1) -> dict:
+    """Estimated NSE option costs for one round trip (entry and exit).
+
+    Every round trip has one buy and one sell per leg, so both sides' charges
+    apply. `premium` is the sold leg's price; hedge-leg turnover is not included.
     """
     turnover = premium * quantity
-    brokerage = 20.0 * n_legs
-    stt = turnover * 0.0015 if is_sell else 0.0  # 0.15% sell side (Apr 2026)
-    exchange_txn = turnover * 0.0003503 * 2  # both sides
-    sebi_fee = turnover * 0.000001 * 2  # ₹10/crore both sides
-    stamp_duty = turnover * 0.00003 if not is_sell else 0.0  # buy side only
+    brokerage = 20.0 * 2 * n_legs
+    stt = turnover * 0.0015  # sell side
+    exchange_txn = turnover * 0.0003503 * 2
+    sebi_fee = turnover * 0.000001 * 2  # Rs 10/crore
+    stamp_duty = turnover * 0.00003  # buy side
     gst = (brokerage + exchange_txn + sebi_fee) * 0.18
-    slippage_est = quantity * 2.0  # ₹2/unit ATM estimate
+    slippage_est = quantity * 2.0  # Rs 2/unit ATM estimate
     total = brokerage + stt + exchange_txn + sebi_fee + stamp_duty + gst + slippage_est
     return {
         "brokerage": round(brokerage, 2),
@@ -436,41 +436,109 @@ def deflated_sharpe_ratio(
 ) -> float:
     """Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014).
 
-    Corrects for multiple testing: ~10 trials can produce Sharpe ≈ 1.5
-    from pure luck. A 2.5 Sharpe among 100 tries deflates below 1.0.
-
-    Args:
-        observed_sharpe: The strategy's raw Sharpe ratio.
-        num_trials: Number of strategy variants / parameter combos tested.
-        num_trades: Number of trades in the backtest.
-        skewness: Skewness of trade returns (0 = normal).
-        kurtosis_excess: Excess kurtosis of trade returns (0 = normal).
-
-    Returns:
-        Probability that the observed Sharpe is genuine (0.0-1.0).
-        Values > 0.95 suggest the edge is real.
+    Probability (0-1) that the true Sharpe beats the best one expected by luck
+    from `num_trials` worthless strategies. `observed_sharpe` must be per trade,
+    not annualised. The spread of Sharpes across trials is not recorded, so its
+    null value, 1/(num_trades - 1), is used.
     """
-    if num_trials <= 1 or num_trades <= 1 or observed_sharpe <= 0:
+    if num_trades < 3:
         return 0.0
+    normal = NormalDist()
+    luck = 0.0
+    if num_trials > 1:
+        gamma = 0.5772156649
+        luck = math.sqrt(1 / (num_trades - 1)) * (
+            (1 - gamma) * normal.inv_cdf(1 - 1 / num_trials)
+            + gamma * normal.inv_cdf(1 - 1 / (num_trials * math.e)))
+    variance = (1 - skewness * observed_sharpe
+                + (kurtosis_excess + 2) / 4 * observed_sharpe ** 2)
+    z = (observed_sharpe - luck) * math.sqrt(num_trades - 1) / math.sqrt(max(variance, 1e-10))
+    return round(normal.cdf(z), 4)
 
-    import math
 
-    # Expected max Sharpe under null (Euler-Mascheroni approximation)
-    euler_mascheroni = 0.5772156649
-    z = math.sqrt(2 * math.log(num_trials))
-    e_max_sharpe = z - (math.log(math.pi) + euler_mascheroni) / (2 * z)
+def compute_performance(rows: list[dict], balance: float, starting_capital: float) -> dict:
+    """All-time performance for the dashboard, from the trades table and wallet.
 
-    # Variance of Sharpe estimator (Lo, 2002) with skew/kurtosis correction
-    sr_var = (1 + 0.25 * (kurtosis_excess - 1) * observed_sharpe**2
-              - skewness * observed_sharpe) / num_trades
-    sr_var = max(sr_var, 1e-10)
-    sr_std = math.sqrt(sr_var)
+    Partial exits are separate rows, so rows sharing a symbol and entry time are
+    one position. The wallet is the record of money; `reconciliation` shows how
+    the saved trades add up to it, including partial exits that older versions
+    credited to the wallet without saving.
+    """
+    rows = sorted(rows, key=lambda r: r["id"])
+    positions: dict[tuple, dict] = {}
+    for r in rows:
+        p = positions.setdefault((r["symbol"], r["entry_time"]), {"pnl": 0.0, "cost": 0.0, **{
+            k: r[k] for k in ("symbol", "direction", "entry_time")}})
+        p["pnl"] += r["pnl"]
+        p["cost"] += _trade_cost(r)
+        p["exit_reason"] = r["exit_reason"]
 
-    # PSR: probability observed Sharpe exceeds the expected max from trials
-    z_score = (observed_sharpe - e_max_sharpe) / sr_std
-    # Approximate CDF of standard normal
-    dsr = 0.5 * (1.0 + math.erf(z_score / math.sqrt(2)))
-    return round(dsr, 4)
+    pos = list(positions.values())
+    pnls = [p["pnl"] for p in pos]
+    n = len(pnls)
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    mean = sum(pnls) / n if n else 0
+    std = math.sqrt(sum((p - mean) ** 2 for p in pnls) / n) if n else 0
+    skew = sum((p - mean) ** 3 for p in pnls) / (n * std ** 3) if std else 0
+    kurt = sum((p - mean) ** 4 for p in pnls) / (n * std ** 4) - 3 if std else 0
+
+    equity, unsaved, prev = [], 0.0, None
+    peak = drawdown = 0.0
+    for r in rows:
+        after = r["balance_after"] or 0
+        if after <= 0:
+            continue
+        if prev is None:
+            prev = after - r["pnl"]
+            equity.append({"time": r["entry_time"], "balance": round(prev, 2)})
+            peak = prev
+        unsaved += after - prev - r["pnl"]
+        prev = after
+        peak = max(peak, after)
+        drawdown = max(drawdown, peak - after)
+        equity.append({"time": r["exit_time"], "balance": after})
+    saved = sum(pnls)
+    before = equity[0]["balance"] - starting_capital if equity else 0.0
+
+    def group(key):
+        out: dict = {}
+        for p in pos:
+            g = out.setdefault(key(p), {"count": 0, "wins": 0, "pnl": 0.0})
+            g["count"] += 1
+            g["wins"] += p["pnl"] > 0
+            g["pnl"] = round(g["pnl"] + p["pnl"], 2)
+        return out
+
+    return {
+        "summary": {
+            "positions": n, "wins": len(wins), "losses": len(losses),
+            "win_rate": round(len(wins) / n * 100, 1) if n else 0,
+            "pnl": round(saved, 2),
+            "profit_factor": round(sum(wins) / -sum(losses), 2) if losses else None,
+            "avg_win": round(sum(wins) / len(wins), 2) if wins else 0,
+            "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0,
+            "expectancy": round(mean, 2),
+            "max_drawdown": round(drawdown, 2),
+            "sharpe_per_trade": round(mean / std, 3) if std else 0,
+            "edge_probability": deflated_sharpe_ratio(
+                mean / std, 5, n, skew, kurt) if std else None,
+            "est_costs": round(sum(p["cost"] for p in pos), 2),
+        },
+        "reconciliation": {
+            "wallet_pnl": round(balance - starting_capital, 2),
+            "before_first_trade": round(before, 2),
+            "saved_trades": round(saved, 2),
+            "unsaved": round(balance - starting_capital - before - saved, 2),
+        },
+        "equity": equity,
+        "by_day": group(lambda p: p["entry_time"][:10]),
+        "by_index": group(lambda p: _symbol_prefix(p["symbol"])),
+        "by_strategy": group(lambda p: "Credit spreads" if p["direction"] == "SHORT_SPREAD"
+                             else "Bought options" if p["direction"] == "LONG" else "Sold options"),
+        "by_reason": group(lambda p: p["exit_reason"] or "UNKNOWN"),
+        "by_hour": group(lambda p: str(_parse_hour(p["entry_time"]))),
+    }
 
 
 if __name__ == "__main__":
