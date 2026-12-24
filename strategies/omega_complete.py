@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import re as regex
 
+from core.cost_engine import leg_charges
 from core.broker_base import BrokerBase
 from core.instrument_selector import InstrumentSelector
 from core.option_chain import OptionChainResolver, OptionContract
@@ -446,6 +447,10 @@ class OmegaStrategy:
             return
 
         if side in ("SELL_CE_SPREAD", "SELL_PE_SPREAD"):
+            if not self.allow_new_spreads:
+                log.info("SPREADS PAUSED: %s %s not traded", side, symbol)
+                self._record_signal_audit(payload, "BLOCKED_SPREADS_PAUSED", "new spreads are paused in settings")
+                return
             self._handle_spread_entry(payload)
             return
 
@@ -1424,6 +1429,13 @@ class OmegaStrategy:
                     log.warning("Spread blocked by guardrail: %s", risk_check.reason)
                     return
 
+        # Check funds before any leg is sold; the slack covers slippage on the fills
+        if self.wallet and self.wallet.available < max_loss_per_unit * quantity * 1.05:
+            log.warning("Spread blocked: needs ₹%.0f, available ₹%.0f",
+                        max_loss_per_unit * quantity, self.wallet.available)
+            self._record_signal_audit(payload, "BLOCKED_FUNDS", "not enough free balance for the spread")
+            return
+
         if hasattr(self.broker, "cache_contract"):
             underlying_price = sell_contract.strike
             for c in (sell_contract, hedge_contract):
@@ -1569,14 +1581,15 @@ class OmegaStrategy:
             security_id=pos.security_id, exchange_segment=pos.exchange_segment,
             side="EXIT", quantity=pos.quantity, price=0,
         )
-        self.om.place_exit(unwind_sell, "SHORT")
+        sell_ltp = self._place_exit_at(unwind_sell, "SHORT", sell_ltp)
 
         unwind_hedge = Signal(
             strategy=pos.strategy, symbol=pos.hedge_trade_symbol,
             security_id=pos.hedge_security_id, exchange_segment=pos.exchange_segment,
             side="EXIT", quantity=pos.quantity, price=0,
         )
-        self.om.place_exit(unwind_hedge, "LONG")
+        hedge_ltp = self._place_exit_at(unwind_hedge, "LONG", hedge_ltp)
+        pos.hedge_current_price = hedge_ltp
 
         sell_pnl = (pos.entry_price - sell_ltp) * pos.quantity
         hedge_pnl = (hedge_ltp - pos.hedge_entry_price) * pos.quantity
@@ -1585,6 +1598,9 @@ class OmegaStrategy:
         trade = self.pm.close_position(pos.security_id, sell_ltp, reason)
         if trade:
             trade.pnl = round(total_pnl, 2)
+            trade.apply_charges(round(
+                leg_charges(pos.entry_price, sell_ltp, pos.quantity, is_long=False)
+                + leg_charges(pos.hedge_entry_price, hedge_ltp, pos.quantity), 2))
             if trade.pnl >= 0:
                 self._consecutive_losses = 0
                 self._consecutive_wins += 1
@@ -1613,13 +1629,14 @@ class OmegaStrategy:
                     exit_reason=reason, strategy=pos.strategy,
                     balance_after=self.wallet.balance if self.wallet else 0,
                     r_multiple=pos.r_multiple(trade.pnl),
+                    charges=trade.charges,
                 )
                 db.delete_position(pos.security_id)
             except Exception as e:
                 log.warning("DB spread trade record failed: %s", e)
 
             log.info("SPREAD CLOSED: %s/%s pnl=₹%.2f (sell=₹%.2f, hedge=₹%.2f) reason=%s",
-                     pos.symbol, pos.hedge_trade_symbol, total_pnl, sell_pnl, hedge_pnl, reason)
+                     pos.symbol, pos.hedge_trade_symbol, trade.pnl, sell_pnl, hedge_pnl, reason)
 
             self.tg.sl_hit(
                 f"{pos.symbol}/{pos.hedge_trade_symbol}", trade.pnl,
@@ -2370,6 +2387,20 @@ class OmegaStrategy:
                 return cfg.get("lot_size", 65)
         return 65
 
+    allow_new_spreads = True   # set from settings; open spreads are managed either way
+
+    def _place_exit_at(self, exit_signal: Signal, direction: str, ltp: float) -> float:
+        """Send an exit and return the price to book: the fill, or ltp without one.
+
+        Paper fills start from ltp and add the slippage model. Live orders keep
+        price=0, so the order manager prices them from a fresh quote.
+        """
+        if self.mode == "paper":
+            exit_signal.price = ltp
+        resp = self.om.place_exit(exit_signal, direction)
+        fill = getattr(resp, "fill_price", 0)
+        return fill if isinstance(fill, (int, float)) and fill > 0 else ltp
+
     def _partial_exit(self, pos, exit_qty: int, price: float) -> None:
         exit_tag = f"{pos.strategy}_{pos.symbol}_{int(time.time())}_partial"
         exit_signal = Signal(
@@ -2382,13 +2413,15 @@ class OmegaStrategy:
             price=0,
             tag=exit_tag,
         )
-        self.om.place_exit(exit_signal, pos.direction)
+        price = self._place_exit_at(exit_signal, pos.direction, price)
 
-        pnl = (price - pos.entry_price) * exit_qty if pos.direction == "LONG" \
-            else (pos.entry_price - price) * exit_qty
         pos.quantity -= exit_qty
         pos.partial_exit_done = True
         trade = self.pm.record_partial_exit(pos, exit_qty, price, "PARTIAL_TP")
+        charges = leg_charges(pos.entry_price, price, exit_qty, pos.is_long)
+        trade.apply_charges(charges)
+        pos.partial_pnl -= charges
+        pnl = trade.pnl
 
         if self.guardrails:
             self.guardrails.release_allocation(pos.symbol, pos.entry_price * exit_qty)
@@ -2405,7 +2438,7 @@ class OmegaStrategy:
                 exit_time=trade.exit_time.isoformat(),
                 exit_reason=trade.exit_reason, strategy=pos.strategy,
                 balance_after=self.wallet.balance if self.wallet else 0,
-                signal_confidence=pos.confidence)
+                signal_confidence=pos.confidence, charges=trade.charges)
         except Exception as e:
             log.warning("DB partial exit record failed: %s", e)
 
@@ -2493,9 +2526,11 @@ class OmegaStrategy:
                 price=0,
                 tag=exit_tag,
             )
-            self.om.place_exit(exit_signal, pos.direction)
+            price = self._place_exit_at(exit_signal, pos.direction, price)
         trade = self.pm.close_position(pos.security_id, price, reason)
         if trade:
+            if _asset != "equity":
+                trade.apply_charges(leg_charges(pos.entry_price, price, pos.quantity, pos.is_long))
             if trade.pnl >= 0:
                 self._consecutive_losses = 0
                 self._consecutive_wins += 1
@@ -2552,6 +2587,7 @@ class OmegaStrategy:
                     ensemble_regime=ctx.get("ensemble_regime", ""),
                     ensemble_confidence=ctx.get("ensemble_confidence", 0),
                     regime_aligned=ctx.get("regime_aligned", 1),
+                    charges=trade.charges,
                 )
                 db.delete_position(pos.security_id)
             except Exception as e:

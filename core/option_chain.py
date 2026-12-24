@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 import requests
 
 IST = ZoneInfo("Asia/Kolkata")
+from core.dhan_access import data_access
+
 log = logging.getLogger(__name__)
 
 EXPIRY_URL = "https://api.dhan.co/v2/optionchain/expirylist"
@@ -87,6 +89,7 @@ class OptionChainResolver:
     def update_token(self, token: str) -> None:
         self._token = token
         self._session.headers["access-token"] = token
+        data_access.ok()
 
     def resolve_lot_size(self, underlying: str, fallback: int = 65) -> int:
         """Get lot size from instrument master (daily Dhan CSV), falling back to config."""
@@ -123,6 +126,9 @@ class OptionChainResolver:
         return False
 
     def _api_post(self, url: str, payload: dict, label: str) -> dict | None:
+        if data_access.paused():
+            return None
+
         if self._is_rate_limited():
             log.warning("API THROTTLED: skipping %s (429 streak=%d)",
                         label, self._consecutive_429s)
@@ -134,7 +140,12 @@ class OptionChainResolver:
 
                 if resp.status_code == 200:
                     self._consecutive_429s = max(0, self._consecutive_429s - 1)
+                    data_access.ok()
                     return resp.json()
+
+                if resp.status_code in (401, 403):
+                    data_access.refused(resp.status_code, resp.text)
+                    return None
 
                 if resp.status_code == 429:
                     self._consecutive_429s += 1

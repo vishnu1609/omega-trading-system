@@ -28,6 +28,8 @@ try:
 except ImportError:
     pass
 
+from core.dhan_access import data_access
+
 log = logging.getLogger(__name__)
 
 EXCHANGE_SEG_MAP = {
@@ -55,6 +57,7 @@ DATA_TIMEOUT = 90
 MAX_RECONNECT_ATTEMPTS = 10
 BASE_RECONNECT_DELAY = 5
 MAX_RECONNECT_DELAY = 60
+FATAL_RETRY_SEC = 600   # wait after Dhan rejects the WebSocket (429, no plan)
 
 
 class LiveFeed:
@@ -139,6 +142,14 @@ class LiveFeed:
             return
 
         while self._running:
+            if self._fatal_error:
+                self._wait(FATAL_RETRY_SEC)
+                self._fatal_error = False
+                continue
+            if data_access.paused():
+                self._mode = "rest_only"
+                self._wait(5)
+                continue
             ws_instruments = self._build_ws_instruments()
             if not ws_instruments:
                 time.sleep(2)
@@ -174,7 +185,6 @@ class LiveFeed:
                 self._ws_connected = True
                 self._connected = True
                 self._mode = "websocket"
-                self._reconnect_count = 0
 
                 try:
                     self._ws_feed.run_forever()
@@ -184,8 +194,9 @@ class LiveFeed:
                         log.error("WebSocket fatal error: %s — switching to REST only", err_str)
                         self._fatal_error = True
                         self._fatal_reason = err_str
+                        self._ws_connected = False
                         self._mode = "rest_only"
-                        return
+                        continue
                     if "connection" in err_str.lower() or "closed" in err_str.lower():
                         log.warning("WebSocket disconnected: %s", err_str)
                     else:
@@ -200,15 +211,22 @@ class LiveFeed:
 
                 if self._is_fatal_error(err_str):
                     log.error("Fatal WebSocket error — REST only mode")
+                    self._fatal_error = True
+                    self._fatal_reason = err_str
                     self._mode = "rest_only"
-                    return
 
-            if self._running:
+            if self._running and not self._fatal_error:
                 self._reconnect_count += 1
                 delay = min(BASE_RECONNECT_DELAY * (2 ** min(self._reconnect_count - 1, 5)),
                             MAX_RECONNECT_DELAY)
                 log.info("WebSocket reconnecting in %ds (attempt %d)", delay, self._reconnect_count)
                 time.sleep(delay)
+
+    def _wait(self, seconds: float) -> None:
+        """Sleep that ends early when the feed stops or gets a new token."""
+        token, end = self._token, time.time() + seconds
+        while self._running and self._token == token and time.time() < end:
+            time.sleep(0.5)
 
     def _process_ws_tick(self, data: dict) -> None:
         """Process a tick from the WebSocket MarketFeed."""
@@ -216,6 +234,8 @@ class LiveFeed:
         self._last_tick_time = now
         self._tick_count += 1
         self._tick_count_1m += 1
+        self._reconnect_count = 0
+        self._fatal_reason = ""
 
         sec_id = str(data.get("security_id", data.get("securityId", "")))
         if not sec_id:
@@ -265,7 +285,7 @@ class LiveFeed:
                 time.sleep(8)
                 continue
 
-            if not self._subscribed:
+            if not self._subscribed or data_access.paused():
                 time.sleep(2)
                 continue
 
@@ -278,6 +298,7 @@ class LiveFeed:
 
             payload = dict(by_seg)
 
+            session.headers["access-token"] = self._token
             try:
                 resp = session.post(LTP_URL, json=payload, timeout=3)
                 if resp.status_code == 200:
@@ -285,6 +306,7 @@ class LiveFeed:
                     now = time.time()
                     self._connected = True
                     self._last_tick_time = now
+                    data_access.ok()
                     fail_streak = 0
                     rate_limit_backoff = 0
 
@@ -307,6 +329,9 @@ class LiveFeed:
                         log.warning("LiveFeed REST rate limited — backing off %ds", wait)
                     time.sleep(wait)
                     continue
+                elif resp.status_code in (401, 403):
+                    self._connected = False
+                    data_access.refused(resp.status_code, resp.text)
                 else:
                     fail_streak += 1
                     if fail_streak == 1 or fail_streak % 30 == 0:
@@ -415,6 +440,8 @@ class LiveFeed:
     def update_token(self, token: str) -> None:
         self._token = token
         self._ws_connected = False
+        self._fatal_error = False
+        data_access.ok()
         if self._ws_feed:
             try:
                 self._ws_feed.close_connection()
@@ -448,6 +475,7 @@ class LiveFeed:
             "ws_connected": self._ws_connected,
             "fatal_error": self._fatal_error,
             "fatal_reason": self._fatal_reason,
+            "data_access": data_access.reason,
             "reconnect_count": self._reconnect_count,
             "total_ticks": self._tick_count,
             "seconds_since_last_tick": round(since_last, 1),

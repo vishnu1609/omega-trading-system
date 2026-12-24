@@ -145,6 +145,11 @@ class ClosedTrade:
     exit_time: datetime = field(default_factory=lambda: datetime.now(_IST))
     exit_reason: str = ""
     is_spread: bool = False
+    charges: float | None = None   # already taken off pnl; None = pnl is gross
+
+    def apply_charges(self, charges: float) -> None:
+        self.charges = charges
+        self.pnl = round(self.pnl - charges, 2)
 
 
 class PositionManager:

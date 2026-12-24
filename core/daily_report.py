@@ -107,12 +107,14 @@ def generate_daily_report(closed_trades, signals_log: list[dict],
         premium = getattr(t, "entry_price", 100)
         qty = getattr(t, "quantity", 65)
         legs = 2 if getattr(t, "is_spread", False) else 1
-        cost = compute_transaction_costs(premium, qty, n_legs=legs)
-        est_charges += cost["total"]
+        if getattr(t, "charges", None) is None:
+            est_charges += compute_transaction_costs(premium, qty, n_legs=legs)["total"]
     est_real_pnl = realised_pnl - est_charges
     haircut_pnl = realised_pnl * 0.45
 
-    lines.append(f"  Est. charges (STT+brokerage+slippage): -₹{est_charges:,.0f}")
+    booked = sum(getattr(t, "charges", None) or 0 for t in closed_trades)
+    lines.append(f"  Charges already deducted: ₹{booked:,.0f}")
+    lines.append(f"  Est. charges not yet deducted: -₹{est_charges:,.0f}")
     lines.append(f"  Est. real P&L (after charges): ₹{est_real_pnl:,.2f}")
     lines.append(f"  Conservative estimate (55% haircut): ₹{haircut_pnl:,.2f}")
     lines.append(f"{'='*60}")
@@ -137,8 +139,8 @@ def save_daily_report(report: str, closed_trades, signals_log: list[dict]):
         premium = getattr(t, "entry_price", 100)
         qty = getattr(t, "quantity", 65)
         legs = 2 if getattr(t, "is_spread", False) else 1
-        cost = compute_transaction_costs(premium, qty, n_legs=legs)
-        est_charges += cost["total"]
+        if getattr(t, "charges", None) is None:
+            est_charges += compute_transaction_costs(premium, qty, n_legs=legs)["total"]
     data = {
         "date": today,
         "categories": {},

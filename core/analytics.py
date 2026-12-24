@@ -395,6 +395,9 @@ def generate_report(analytics: dict | None = None) -> str:
 
 
 def _trade_cost(t: dict) -> float:
+    """Estimated costs still missing from a trade's P&L."""
+    if t.get("charges") is not None:
+        return 0.0
     legs = 2 if t.get("direction") == "SHORT_SPREAD" else 1
     return compute_transaction_costs(
         t.get("entry_price") or 0, t.get("quantity") or 0, n_legs=legs)["total"]

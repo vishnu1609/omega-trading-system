@@ -94,25 +94,6 @@ def main() -> None:
                 sys.exit(1)
         except (OSError, ValueError):
             pass
-    import subprocess as _sp
-    try:
-        result = _sp.run(
-            ["lsof", str(Path(__file__).parent / "data" / "omega.db")],
-            capture_output=True, text=True,
-        )
-        for line in result.stdout.strip().splitlines()[1:]:
-            parts = line.split()
-            if len(parts) >= 2:
-                pid = int(parts[1])
-                if pid != my_pid:
-                    log.warning("Killing stale process PID %d holding omega.db", pid)
-                    try:
-                        _os.kill(pid, 9)
-                    except OSError:
-                        pass
-        import time as _t; _t.sleep(0.5)
-    except Exception:
-        pass
     _pid_file.write_text(str(my_pid))
     _atexit.register(lambda: _pid_file.unlink(missing_ok=True))
 
@@ -316,6 +297,10 @@ def main() -> None:
     strategy.live_feed = live_feed
     strategy.sig_gen = None
     strategy.equity_broker = groww_broker
+    strategy.allow_new_spreads = settings.get("strategy", {}).get("allow_new_spreads", True)
+    if not strategy.allow_new_spreads:
+        log.info("New spread trades are paused (strategy.allow_new_spreads)")
+
     muse_cfg = settings.get("muse", {})
     if muse_cfg.get("enabled") and strategy.ml_engine:
         from ml.muse import MuseAdvisor

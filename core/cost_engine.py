@@ -80,6 +80,18 @@ def compute_trade_cost(
     )
 
 
+def leg_charges(entry_price: float, exit_price: float, quantity: int,
+                is_long: bool = True) -> float:
+    """Brokerage and taxes for opening and closing one option leg.
+
+    Slippage is left out: it is already in the fill prices.
+    """
+    if quantity <= 0:
+        return 0.0
+    buy, sell = (entry_price, exit_price) if is_long else (exit_price, entry_price)
+    return round(compute_trade_cost(buy, sell, quantity, slippage_ticks=0).total, 2)
+
+
 def estimate_round_trip_cost(premium: float, quantity: int) -> float:
     """Quick estimate: total cost of buying then selling at same price."""
     if premium <= 0 or quantity <= 0:

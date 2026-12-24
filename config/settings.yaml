@@ -25,6 +25,7 @@ strategy:
   name: "omega_complete"
   mode: "paper"                 # "paper" or "live" — start paper always
   default_qty_lots: 1           # conservative: 1 lot per trade, scale up on winners
+  allow_new_spreads: false      # paused: lost ~Rs 178/trade after costs on 16 days of stored option prices
 
 webhook:
   host: "127.0.0.1"             # this computer only; the dashboard can close trades

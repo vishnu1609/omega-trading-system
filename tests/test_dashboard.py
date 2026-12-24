@@ -38,8 +38,11 @@ def test_partial_exit_is_saved_and_reconciles(env, client):  # noqa: F811
     env.s._partial_exit(pos, 65, 120.0)
     env.s._exit_position(pos, 90.0, "TRAIL_SL")
     rows = OmegaDB.get().get_trades()
-    assert sorted(r["pnl"] for r in rows) == [-1300.0, 1300.0]
-    assert env.pm.realised_pnl == 0
+    for r in rows:
+        gross = (r["exit_price"] - r["entry_price"]) * r["quantity"]
+        assert r["charges"] > 47 and r["pnl"] == pytest.approx(gross - r["charges"], abs=0.02)
+    assert env.pm.realised_pnl == pytest.approx(sum(r["pnl"] for r in rows))
+    assert env.wallet.balance == pytest.approx(100_000 + env.pm.realised_pnl)
     perf = client.get("/api/performance").json()
     assert perf["summary"]["positions"] == 1
     assert perf["reconciliation"]["unsaved"] == 0
@@ -55,7 +58,7 @@ def test_manual_spread_close_exits_both_legs_and_frees_margin(env, client):  # n
         hedge_entry_price=40.0, net_credit=20.0, max_loss=80.0, strategy="omega_spread"))
     env.broker.prices = {"1001": 50.0, "1003": 35.0}
     body = client.post("/api/close_position", json={"security_id": "1001"}).json()
-    assert body["ok"] and body["pnl"] == 325.0
+    assert body["ok"] and 0 < body["pnl"] < 325.0 - 94  # after slippage and four orders' charges
     assert [(o["securityId"], o["transactionType"]) for o in env.broker._orders] == [
         ("1001", "BUY"), ("1003", "SELL")]
     assert env.wallet.in_trade == 0
@@ -75,7 +78,7 @@ def test_page_and_csv(env, client):  # noqa: F811
     pos = add_long(env, 65)
     env.s._exit_position(pos, 110.0, "TRAIL_SL")
     rows = list(csv.DictReader(io.StringIO(client.get("/api/export_csv").text)))
-    assert rows[0]["symbol"] == "NIFTY26000CE" and float(rows[0]["pnl"]) == 650
+    assert rows[0]["symbol"] == "NIFTY26000CE" and 0 < float(rows[0]["pnl"]) < 650 - 47
 
 
 def test_performance_with_no_trades():

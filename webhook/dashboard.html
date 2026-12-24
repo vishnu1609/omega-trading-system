@@ -299,7 +299,7 @@ function attention() {
   else if (h * 36e5 < new Date(S.next_session + 'T15:30:00+05:30') - new Date(S.server_time)) out.push(['warn', 'Soon', `<b>The Dhan token expires in ${Math.floor(h)}h ${Math.floor(h % 1 * 60)}m.</b> The next session needs a new one from web.dhan.co.`]);
   if (r.bot_killed) out.push(['down', 'Stopped', '<b>The daily loss limit was hit.</b> No new trades until the next trading day.']);
   if (!Object.values(S.index_prices || {}).some(v => v > 0))
-    out.push([open ? 'down' : 'warn', 'No feed', '<b>No live prices from Dhan.</b> Signals fall back to Yahoo, 15 to 20 minutes late. Live prices need an active Dhan Data API plan.']);
+    out.push([open ? 'down' : 'warn', 'No feed', `<b>${esc(f.data_access || 'No live prices from Dhan')}.</b> Index signals use Yahoo prices (SENSEX is about 15 minutes late), and spreads cannot open without Dhan option data. The bot retries every 5 minutes.`]);
   else if (open && !f.ws_connected) out.push(['warn', 'Slow feed', '<b>Live prices are being polled.</b> The WebSocket is not connected.']);
   if (S.loss_cooldown_remaining > 0) out.push(['warn', 'Cooldown', `<b>Paused after ${S.consecutive_losses} losses in a row.</b> Resumes in ${Math.ceil(S.loss_cooldown_remaining / 60)} min.`]);
   return out.length ? `<ul class="notes">${out.map(([t, k, m]) => `<li><span class="tag ${t}">${k}</span><span class="sec">${m}</span></li>`).join('')}</ul>` : '';

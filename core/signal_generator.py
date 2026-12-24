@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import requests
 import yfinance as yf
 
+from core.dhan_access import data_access
 from core.signal_scorer import (
     ScoredSignal, score_signal, select_best_signals, format_score_report,
     _get_correlation_group,
@@ -465,14 +466,14 @@ class SignalGenerator:
         if not security_id and dhan_info:
             security_id, exchange_segment, instrument_type = dhan_info
 
-        if security_id and self.access_token:
+        if security_id and self.access_token and not data_access.paused():
             raw = self._fetch_dhan(security_id, exchange_segment, instrument_type)
             if raw:
                 raw = self._filter_ghost_candles(raw, inst_name)
                 raw = self._sanitize_outliers(raw, inst_name)
                 self._data_source[inst_name] = "DHAN"
                 return raw[-500:] if len(raw) > 500 else raw
-            log.warning("Dhan fetch empty for %s — falling back to Yahoo (15-20 min delayed!)", inst_name)
+            log.warning("Dhan fetch empty for %s — falling back to Yahoo", inst_name)
 
         candles = self._fetch_yahoo(inst_name)
         if candles:
@@ -620,9 +621,13 @@ class SignalGenerator:
                 if resp.status_code == 429:
                     time.sleep(2 * (attempt + 1))
                     continue
+                if resp.status_code in (401, 403):
+                    data_access.refused(resp.status_code, resp.text)
+                    return []
                 if resp.status_code != 200:
                     log.warning("Dhan candle API status %d for %s", resp.status_code, security_id)
                     return []
+                data_access.ok()
                 data = resp.json()
                 log.info("Dhan candle API returned %d candles for securityId=%s", len(data.get("timestamp", [])), security_id)
                 break
