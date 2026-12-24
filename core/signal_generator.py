@@ -1096,6 +1096,7 @@ class SignalGenerator:
         # ── Ensemble regime alignment gate ──
         regime_score_bonus = 0
         regime_aligned = True
+        sideways_regime = False
         _rs = self._regime_state.get(inst_name)
         if _rs and _rs.confidence > 0.6:
             if _rs.regime == "TRENDING_DOWN":
@@ -1116,12 +1117,7 @@ class SignalGenerator:
                     regime_score_bonus = 5
             elif _rs.regime in ("RANGING", "CHOPPY"):
                 regime_score_bonus = -5
-                if (buy_signal or sell_signal) and score < 65:
-                    log.info("REGIME GATE: %s blocking directional (score=%d<65) in %s(conf=%.2f)",
-                             inst_name, score, _rs.regime, _rs.confidence)
-                    buy_signal = False
-                    sell_signal = False
-                    regime_aligned = False
+                sideways_regime = True  # score gate runs below, once the signal can be scored
 
         india_vix = self._fetch_india_vix()
         ibs_val = self._calc_ibs(candles)
@@ -1143,8 +1139,10 @@ class SignalGenerator:
         if buy_signal or sell_signal:
             _avg_v = sum(c.volume for c in candles[max(0, i-19):i+1]) / min(20, i+1) if i >= 0 else 1
             _cur_v = candles[i].volume if candles[i].volume > 0 else 0
-            _vol_r = _cur_v / _avg_v if _avg_v > 0 else 0
-            if _vol_r < 0.1:
+            # No volume in the whole window means the feed doesn't report it (Yahoo
+            # indices), not that trading is thin, so there is nothing to filter on.
+            _vol_r = _cur_v / _avg_v if _avg_v > 0 else None
+            if _vol_r is not None and _vol_r < 0.1:
                 log.info("VOLUME FILTER: %s vol_ratio=%.2f < 0.1 — extremely low volume, blocking signal", inst_name, _vol_r)
                 buy_signal = False
                 sell_signal = False
@@ -1154,21 +1152,6 @@ class SignalGenerator:
                 log.info("VWAP DISTANCE: %s price too close to VWAP (%.3f%%) — weak conviction, blocking signal", inst_name, vwap_dist_pct)
                 buy_signal = False
                 sell_signal = False
-
-        trade_dir = self._trade_dir.get(inst_name, 0)
-
-        if buy_signal:
-            trade_dir = 1
-        if sell_signal:
-            trade_dir = -1
-
-        trail_exit_long = trade_dir == 1 and close < chand_long[i] and chand_long[i] > 0
-        trail_exit_short = trade_dir == -1 and close > chand_short[i] and chand_short[i] > 0
-
-        if trail_exit_long or trail_exit_short:
-            trade_dir = 0
-
-        self._trade_dir[inst_name] = trade_dir
 
         strategy = "omega_futures" if asset == "futures" else "omega_complete"
         last = self._last_signal.get(inst_name, "")
@@ -1185,7 +1168,9 @@ class SignalGenerator:
         sig_hour = sig_time.hour
         sig_minute = sig_time.minute
 
-        def _build_signal(side: str, sl: float, chand_stop: float) -> dict:
+        def _build_signal(side: str, sl: float, chand_stop: float,
+                          preview: bool = False) -> dict:
+            """preview scores the signal without logging it or counting a repeat."""
             atr_sl = atr_vals[i] * 2.0
             if "BUY" in side.upper():
                 dynamic_sl = round(close - atr_sl, 2)
@@ -1251,7 +1236,9 @@ class SignalGenerator:
                 prev_day_high=pdh,
                 prev_day_low=pdl,
                 volatility_regime=vol_regime,
-                signal_repeat_count=self._track_signal_repeat(inst_name, side),
+                signal_repeat_count=(
+                    self._signal_repeat_count.get(f"{inst_name}_{side}", 0) + 1 if preview
+                    else self._track_signal_repeat(inst_name, side)),
                 vwap_band_position=vwap_bp,
             )
             data_src = self._data_source.get(inst_name, "UNKNOWN")
@@ -1300,6 +1287,8 @@ class SignalGenerator:
                 "regime": round(scored.regime_score, 1),
                 "vwap_band": round(scored.vwap_band_score, 1),
             }
+            if preview:
+                return payload
             total_penalty = stale_penalty + chop_penalty
             parts = []
             if stale_penalty > 0:
@@ -1310,6 +1299,37 @@ class SignalGenerator:
             log.info("SIGNAL: %s %s — %s%s",
                      side, inst_name, format_score_report(scored), penalty_note)
             return payload
+
+        # Sideways market: only strong directional signals pass. Runs before any
+        # direction or cooldown state changes, so a blocked signal leaves no trace.
+        if sideways_regime and (buy_signal or sell_signal):
+            if buy_signal:
+                gate_side = "BUY" if asset == "futures" else "BUY_CE"
+                gate_stop = chand_long[i]
+            else:
+                gate_side = "SELL" if asset == "futures" else "BUY_PE"
+                gate_stop = chand_short[i]
+            gate_score = _build_signal(gate_side, round(gate_stop, 2), gate_stop, preview=True)["score"]
+            if gate_score < 65:
+                log.info("REGIME GATE: %s blocking %s (score=%.1f<65) in %s(conf=%.2f)",
+                         inst_name, gate_side, gate_score, _rs.regime, _rs.confidence)
+                buy_signal = False
+                sell_signal = False
+
+        trade_dir = self._trade_dir.get(inst_name, 0)
+
+        if buy_signal:
+            trade_dir = 1
+        if sell_signal:
+            trade_dir = -1
+
+        trail_exit_long = trade_dir == 1 and close < chand_long[i] and chand_long[i] > 0
+        trail_exit_short = trade_dir == -1 and close > chand_short[i] and chand_short[i] > 0
+
+        if trail_exit_long or trail_exit_short:
+            trade_dir = 0
+
+        self._trade_dir[inst_name] = trade_dir
 
         now_ts = time.time()
         last_sig_ts = self._signal_time.get(inst_name, 0)
