@@ -1293,6 +1293,8 @@ class OmegaStrategy:
             log.warning("DB position upsert failed: %s", e)
 
         self._record_executed(payload, trade_symbol, [position])
+        if self.second_lot:
+            self.second_lot.bought(position)
 
         if self.live_feed and contract and contract.security_id.isdigit():
             from core.live_feed import EXCHANGE_SEG_MAP
@@ -2389,6 +2391,7 @@ class OmegaStrategy:
         return 65
 
     allow_new_spreads = True   # set from settings; open spreads are managed either way
+    second_lot = None          # paper experiment (core/second_lot.py); records only, never trades
 
     def _place_exit_at(self, exit_signal: Signal, direction: str, ltp: float) -> float:
         """Send an exit and return the price to book: the fill, or ltp without one.
@@ -2419,6 +2422,8 @@ class OmegaStrategy:
         pos.quantity -= exit_qty
         pos.partial_exit_done = True
         trade = self.pm.record_partial_exit(pos, exit_qty, price, "PARTIAL_TP")
+        if self.second_lot:
+            self.second_lot.bot_sold(pos, exit_qty, price, "PARTIAL_TP")
         charges = leg_charges(pos.entry_price, price, exit_qty, pos.is_long)
         trade.apply_charges(charges)
         pos.partial_pnl -= charges
@@ -2530,6 +2535,8 @@ class OmegaStrategy:
             price = self._place_exit_at(exit_signal, pos.direction, price)
         trade = self.pm.close_position(pos.security_id, price, reason)
         if trade:
+            if self.second_lot:
+                self.second_lot.bot_sold(pos, pos.quantity, price, reason)
             if _asset != "equity":
                 trade.apply_charges(leg_charges(pos.entry_price, price, pos.quantity, pos.is_long))
             if trade.pnl >= 0:

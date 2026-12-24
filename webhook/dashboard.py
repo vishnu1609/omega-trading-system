@@ -460,6 +460,21 @@ def api_performance():
             "trades": rows, "notes": _read_state().get("trade_notes", {})}
 
 
+@router.get("/api/second_lot")
+def api_second_lot():
+    """The hold-one-more-lot experiment. Works with the bot stopped, from saved pairs."""
+    import yaml
+    from core.second_lot import SecondLot
+    running = getattr(_bot.get("strategy"), "second_lot", None)
+    cfg = yaml.safe_load((Path(__file__).parent.parent / "config" / "settings.yaml").read_text())
+    exp = cfg.get("second_lot", {})
+    args = dict(stop_pct=exp.get("stop_pct", 50), hold_until=cfg["session"]["square_off_time"],
+                max_daily_loss=cfg["risk"]["max_daily_loss"])
+    live = running or SecondLot(**args)
+    return {**live.summary(), "running": bool(running), "enabled": bool(exp.get("enabled")),
+            "replay": SecondLot(**args, source="replay").summary()}
+
+
 @router.get("/api/reverse_engine")
 async def api_reverse_engine():
     from core.reverse_engine import ReverseEngine

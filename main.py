@@ -301,6 +301,20 @@ def main() -> None:
     if not strategy.allow_new_spreads:
         log.info("New spread trades are paused (strategy.allow_new_spreads)")
 
+    second_cfg = settings.get("second_lot", {})
+    if second_cfg.get("enabled") and mode == "paper":
+        try:
+            from core.second_lot import SecondLot
+            strategy.second_lot = SecondLot(
+                broker, live_feed, stop_pct=second_cfg.get("stop_pct", 50),
+                hold_until=session_cfg.get("square_off_time", "15:10"),
+                lots={k.upper(): v["lot_size"] for k, v in instruments.items() if v.get("lot_size")},
+                max_daily_loss=risk_cfg.get("max_daily_loss", 0), notify=tg.send)
+            log.info("Second lot experiment on: %s (records only, sends no orders)",
+                     strategy.second_lot.rule)
+        except Exception as e:
+            log.warning("Second lot experiment is off: %s", e)
+
     muse_cfg = settings.get("muse", {})
     if muse_cfg.get("enabled") and strategy.ml_engine:
         from ml.muse import MuseAdvisor
@@ -573,6 +587,9 @@ def main() -> None:
             except Exception as exc:
                 log.error("Position monitoring error: %s", exc)
                 tg.error("monitor_positions", exc)
+
+            if strategy.second_lot:
+                strategy.second_lot.tick()
 
             now_ts = time.time()
             if now_ts - _last_margin_sync > margin_sync_interval:

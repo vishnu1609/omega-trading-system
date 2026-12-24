@@ -147,6 +147,21 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
   padding:8px 11px;font-size:12px;color:var(--ink-2);white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,.4)}
 .tip b{display:block;color:var(--ink);font-size:14px}
 
+/* Second lot: one slot per trading day until the verdict */
+.slots{display:grid;grid-template-columns:repeat(40,minmax(0,1fr));gap:3px;height:190px;position:relative}
+.slots::before{content:"";position:absolute;inset:50% 0 auto;border-top:1px solid var(--line-strong)}
+.slots>*{position:relative;border-radius:3px;min-width:0}
+.slots>i{align-self:center;height:14px;border:1px solid var(--line-strong);background:var(--panel)}
+.slots>b{outline-offset:1px}
+.slots>b:hover,.slots>b:focus-visible{background:var(--raised)}
+.slots>b::after{content:"";position:absolute;left:0;right:0;height:max(var(--h),2px)}
+.slots>b.up::after{bottom:50%;background:var(--gold);border-radius:3px 3px 0 0}
+.slots>b.down::after{top:50%;background:var(--ink-3);border-radius:0 0 3px 3px}
+.slots.few{display:flex;gap:6px}.slots.few>b{flex:0 1 84px}
+.key{display:flex;gap:6px 20px;flex-wrap:wrap;color:var(--ink-2);margin-top:14px}
+.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px}
+.verdict{font-size:20px;font-weight:600;letter-spacing:-.01em;margin-bottom:4px}
+
 /* Position */
 .pos{display:grid;gap:16px}
 .pos header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -179,6 +194,7 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
   .top{padding:10px 16px;gap:8px 18px}.idx{gap:6px 18px}.top .end{margin-left:0}
   .view{padding:20px 16px 48px;gap:24px}
   .panel{padding:16px}.panel.flush{padding:0}
+  .slots{gap:1px;height:150px}.slots>i{height:8px;border-width:0;background:var(--line)}
   .bar{grid-template-columns:92px minmax(0,1fr) 80px;gap:10px}
   .strip,.strip.six{grid-template-columns:1fr 1fr}
   .notes li{flex-direction:column;gap:6px}
@@ -204,12 +220,12 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
 (() => {
 let csrf = '__CSRF_TOKEN__';
 const $ = id => document.getElementById(id);
-const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance']];
+const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance'],['second','Second lot']];
 const MORE = [['signals','Signals'],['chain','Option chain'],['reverse','Trade review'],['risk','Risk'],['ml','ML engine'],['system','System'],['goal','Goal']];
 const opened = new Set();
 let filter = 'all', more = false;
 let S = null, P = null, view = 'overview', offline = false, armed = null;
-let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false};
+let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false}, second = {data:null, error:''};
 let perfKey = null, lastSwing = null, swingQuiet = 0;
 
 /* Formatting */
@@ -288,6 +304,17 @@ function drawChart() {
   box.onpointermove = ev => show(Math.round((ev.clientX - box.getBoundingClientRect().left - L) / (W - L - R) * end));
   box.onpointerleave = hide; box.onblur = hide; box.onfocus = () => show(at);
   box.onkeydown = ev => { const d = {ArrowLeft:-1, ArrowRight:1}[ev.key]; if (d) { ev.preventDefault(); show(at + d); } };
+}
+
+/* Hover or focus a day in the second-lot chart */
+function slotTips() {
+  document.querySelectorAll('.slots').forEach(box => {
+    const tip = Object.assign(document.createElement('div'), {className:'tip', hidden:true}); tip.style.zIndex = 2; box.parentNode.style.position = 'relative'; box.parentNode.append(tip);
+    const show = e => { const b = e.target.closest('[data-tip]'); if (!b) return; const [t, ...rest] = b.dataset.tip.split('|');
+      tip.replaceChildren(Object.assign(document.createElement('b'), {textContent:t}), ...rest.map(x => Object.assign(document.createElement('div'), {textContent:x}))); tip.hidden = false;
+      tip.style.left = Math.max(4, Math.min(box.offsetLeft + b.offsetLeft + b.offsetWidth / 2 - tip.offsetWidth / 2, box.parentNode.clientWidth - tip.offsetWidth - 4)) + 'px'; tip.style.top = box.offsetTop - 8 + 'px'; };
+    box.onpointerover = show; box.addEventListener('focusin', show); box.onpointerleave = () => { tip.hidden = true; }; box.addEventListener('focusout', () => { tip.hidden = true; });
+  });
 }
 
 /* Things that need the user, worst first */
@@ -422,6 +449,41 @@ const VIEWS = {
       <section><h2>By exit reason</h2>${bars(P.by_reason, {label: k => WHY[k] || words(k)})}</section><section><h2>How the balance adds up</h2>${reconcile()}</section></div>`;
   },
 
+  second() {
+    const d = second.data;
+    if (!d) return head('Second lot') + `<div class="panel flush">${second.error ? empty('Could not load the experiment', esc(second.error)) : empty('Loading', 'Reading the saved pairs.')}</div>`;
+    const v = d.verdict, r = d.replay, t = d.totals, rule = d.rule, left = v.next_look - v.days;
+    const slots = (days, size) => {
+      const max = Math.max(...days.map(x => Math.abs(x.diff)), 1);
+      return days.map(x => `<b class="${x.diff >= 0 ? 'up' : 'down'}" style="--h:${Math.abs(x.diff) / max * 48}%" tabindex="0" role="img" data-tip="${esc(`${longDay(x.day)}|Bot’s exit ${pnl(x.bot, 0)}|Held on ${pnl(x.held, 0)}`)}" aria-label="${esc(`${longDay(x.day)}: bot’s exit ${pnl(x.bot, 0)}, held on ${pnl(x.held, 0)}`)}"></b>`).join('') + '<i></i>'.repeat(Math.max(0, size - days.length));
+    };
+    const key = '<div class="key"><span><i style="background:var(--gold)"></i>Holding on did better</span><span><i style="background:var(--ink-3)"></i>Bot’s exit did better</span></div>';
+    const table = (days, foot) => `<div class="panel flush"><div class="scroll"><table><thead><tr><th>Day</th><th class="r">Pairs</th><th class="r">Bot’s exit</th><th class="r">Held on</th><th class="r">Difference</th></tr></thead><tbody>${days.map(x => `<tr><td>${longDay(x.day)}</td><td class="r">${x.pairs}</td><td class="r">${pl(x.bot, 0)}</td><td class="r">${pl(x.held, 0)}</td><td class="r"><b>${pnl(x.diff, 0)}</b></td></tr>`).join('')}${foot || ''}</tbody></table></div></div>`;
+    const say = {collecting:[v.days ? `Day ${v.days} of ${v.next_look}` : 'Waiting for the first trade', v.days ? `${plural(left, 'more trading day')} before this can be judged. Until then the numbers below are not a reason to act.` : `The count starts with the next option the bot buys. It needs ${v.next_look} trading days before it can be judged.`],
+      passed:['Passed: holding a second lot beat the bot’s exit', `Judged on the first ${v.judged_on} trading days, and still ahead without its best day. The next step is a small test, not full size.`],
+      failed:['Failed: keep the bot’s own exits', `Judged on the first ${v.judged_on} trading days. Holding on did not beat selling by enough to trust.`]}[v.state];
+    const size = v.judged_on || v.next_look, today = S.server_time.slice(0, 10), now = d.pairs.filter(p => p.state === 'open' && p.day === today);
+    const net = p => (p.last - p.entry) * p.qty;
+    const limits = x => `${x.limit_days.length} of ${plural(x.days.length, 'day')}`;
+    return head('Second lot', `<span class="tag ${d.running ? 'up' : 'gold'}">${!d.enabled ? 'Turned off' : d.running ? 'Recording' : 'Starts with the bot'}</span>`) +
+      `<p class="sec">Is the bot selling too early? Each time it buys an option, this notes one more lot at the same price and holds it until ${rule.hold_until}, or until it has lost ${n(rule.stop_pct, 0)}%. It sends no orders and uses no money.</p>
+      <section><div class="panel"><p class="verdict">${say[0]}</p><p class="sec" style="margin-bottom:20px">${say[1]}</p>
+        <div class="slots"${size > 40 ? ' style="grid-template-columns:repeat(80,minmax(0,1fr));gap:2px"' : ''}>${slots(d.days.slice(0, size), size)}</div>${key}</div></section>` +
+      (now.length ? `<section><h2>Running now</h2><div class="panel flush"><div class="scroll"><table><thead><tr><th>Contract</th><th class="r">Bought at</th><th class="r">Now</th><th class="r">Bot’s lot</th><th class="r">Second lot</th></tr></thead><tbody>${now.map(p => `<tr><td>${esc(contract(p.symbol))}<small>${p.entry_time.slice(11, 16)}</small></td><td class="r">${rs(p.entry)}</td><td class="r">${rs(p.last)}</td><td class="r">${p.bot_pnl == null ? '<span class="muted">Still holding</span>' : `${pl(p.bot_pnl, 0)}<small>${why(p.bot_reason)}</small>`}</td><td class="r">${p.held_pnl == null ? `${pl(net(p), 0)}<small>Before costs</small>` : `${pl(p.held_pnl, 0)}<small>Stopped out</small>`}</td></tr>`).join('')}</tbody></table></div></div></section>` : '') +
+      (d.days.length ? strip([['Bot’s exit', pl(t.bot, 0), plural(t.pairs, 'pair')], ['Held on', pl(t.held, 0), `${d.stopped_out} stopped out`], ['Extra cash needed', rs(d.extra_capital, 0), 'Most at one time'], ['Loss limit hit', limits(d), 'If both lots were real']]) + `<section><h2>Day by day</h2>${table([...d.days].reverse())}</section>` : '') +
+      (r.days.length ? `<section><h2>Practice run on ${day(r.days[0].day)} to ${day(r.days.at(-1).day)}</h2>
+        <p class="sec">These are the days that gave us the idea, so they don’t count towards the ${d.looks[0]}. Holding on won by a lot, but look at what it would have taken.</p>
+        ${strip([['Bot’s exit', pl(r.totals.bot, 0), plural(r.totals.pairs, 'pair')], ['Held on', pl(r.totals.held, 0), `${r.stopped_out} stopped out`], ['Extra cash needed', rs(r.extra_capital, 0), `Your balance is ${rs(S.wallet?.balance, 0)}`], ['Loss limit hit', limits(r), 'If both lots were real']])}
+        <div class="two"><div class="panel"><div class="slots few">${slots(r.days, 0)}</div>${key}</div>${table(r.days)}</div></section>` : '') +
+      `<section><h2>How it will be judged</h2><div class="panel">${facts([
+        ['When', `After ${d.looks[0]} trading days, then once more after ${d.looks[1]}`],
+        ['To pass', `Ahead in at least ${n(d.pass_chance * 100, 1)}% of 4,000 reshuffles of those days`],
+        ['And', 'Still ahead after removing its best day'],
+        ['Costs', 'Brokerage, taxes and slippage come off both sides'],
+        ['Not counted', `${plural(d.void, 'pair')} so far: stuck prices, or the bot was off at the exit`],
+        ['Changing the stop', 'Starts the count again from day one']])}</div></section>`;
+  },
+
   reverse() {
     const btn = `<button class="btn primary" data-act="review"${review.loading ? ' disabled' : ''}>${review.loading ? 'Reviewing…' : review.data ? 'Run again' : 'Run review'}</button>`;
     const d = review.data;
@@ -485,7 +547,7 @@ function paint(force) {
   const wrap = v.querySelector('.chain-wrap'), top = wrap?.scrollTop, left = [...v.querySelectorAll('.scroll')].map(e => e.scrollLeft);
   v.innerHTML = painted = html;
   v.querySelectorAll('.scroll').forEach((e, i) => { e.scrollLeft = left[i] || 0; });
-  drawChart();
+  drawChart(); slotTips();
   const next = v.querySelector('.chain-wrap');
   if (next) { if (chain.scroll) { chain.scroll = false; const a = next.querySelector('.atm'); if (a) next.scrollTop = a.offsetTop - next.clientHeight / 2; } else next.scrollTop = top || 0; }
   if (keep) $(keep)?.focus({preventScroll:true});
@@ -504,7 +566,7 @@ function chrome() {
 }
 function clock() { const c = $('clock'); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', {timeZone:'Asia/Kolkata'}) + ' IST'; }
 function toast(msg) { const t = $('toast'); t.className = 'toast'; t.textContent = msg; clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; t.textContent = ''; }, 4000); }
-function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); }
+function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); if (v === 'second') loadSecond().then(() => { if (view === 'second') paint(true); }); }
 
 /* Data */
 async function getJson(url, opts) { const r = await fetch(url, opts); if (!r.ok) throw new Error(`Server error ${r.status}`); return r.json(); }
@@ -514,6 +576,7 @@ async function poll() {
     S = await getJson('/api/state', {signal: AbortSignal.timeout(5000)}); csrf = S.csrf || csrf; offline = false;
     const key = `${(S.closed_trades || []).length}|${S.wallet?.balance}`;
     if (key !== perfKey) { P = await getJson('/api/performance', {signal: AbortSignal.timeout(8000)}); perfKey = key; }
+    if (view === 'second') await loadSecond();
     swing();
   } catch (e) { offline = true; }
   if (S) { chrome(); paint(); } else $('view').innerHTML = empty('The bot is not responding', 'Start it with main.py. This page will reconnect by itself.');
@@ -524,6 +587,9 @@ function swing() {
   if (!(S.positions || []).length || Math.abs(d) < 500 || Date.now() < swingQuiet) return;
   swingQuiet = Date.now() + 3e4; toast(`Open P&L moved ${pnl(d, 0)}`);
   if ('Notification' in window && Notification.permission === 'granted') new Notification('Omega Trading', {body:`Open P&L moved ${pnl(d, 0)}`});
+}
+async function loadSecond() {
+  try { second = {data: await getJson('/api/second_lot', {signal: AbortSignal.timeout(8000)}), error:''}; } catch (e) { second.error = /404/.test(e.message) ? 'The bot is still running the older version. Restart it to start the experiment.' : e.message; }
 }
 async function loadChain(ul, expiry) {
   chain = {ul, data:null, loading:true, scroll:false}; if (view === 'chain') paint(true);

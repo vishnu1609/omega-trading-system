@@ -27,6 +27,10 @@ strategy:
   default_qty_lots: 1           # conservative: 1 lot per trade, scale up on winners
   allow_new_spreads: false      # paused: lost ~Rs 178/trade after costs on 16 days of stored option prices
 
+second_lot:                     # paper experiment: is the bot selling too early?
+  enabled: true                 # notes 1 extra lot per option buy and holds it; sends no orders
+  stop_pct: 50                  # give up if the premium halves. Changing this restarts the 40-day count
+
 webhook:
   host: "127.0.0.1"             # this computer only; the dashboard can close trades
   port: 8000
