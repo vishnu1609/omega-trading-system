@@ -130,3 +130,20 @@ def test_paused_spreads_are_recorded_but_not_traded(env, monkeypatch):  # noqa: 
     env.s.allow_new_spreads = True
     env.s.process_signal(dict(payload))
     assert len(entered) == 1
+
+
+@pytest.mark.parametrize("side", ["BUY_CE", "BUY_PE"])
+def test_morning_call_and_put_signals_open_a_trade(env, monkeypatch, side):  # noqa: F811
+    # before 13:30 the instrument name was never set, so every call/put crashed
+    kind = side[-2:]
+    chain = env.s.option_chain
+    contract = SimpleNamespace(
+        security_id="1001", strike=26000, option_type=kind, mid_price=200.0, ltp=200.0, bid=199.9,
+        ask=200.1, oi=1000, iv=14.0, expiry="", underlying="NIFTY", lot_size=65,
+        exchange_segment="NSE_FNO", trade_symbol=f"NIFTY26000{kind}")
+    monkeypatch.setattr(chain, "resolve_delta_option", lambda **k: contract, raising=False)
+    monkeypatch.setattr(chain, "resolve_lot_size", lambda n, fallback=65: 65, raising=False)
+    assert Clock.current.hour < 13
+    env.s.process_signal({"symbol": "NIFTY", "side": side, "close": 26000.0, "sl": 25900.0, "score": 80,
+                          "confidence": "MEDIUM", "rsi": 50, "atr": 20.0, "asset": "options"})
+    assert [p.option_type for p in env.pm.open_positions] == [kind]

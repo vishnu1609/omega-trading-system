@@ -603,6 +603,7 @@ class OmegaStrategy:
 
         # --- PCR sentiment filter (research: neutral 0.85-1.15, block extremes) ---
         direction_pre = "LONG" if side.startswith("BUY") else "SHORT"
+        inst_name = self._resolve_instrument(symbol)
         if self.guardrails and self.option_chain and inst_name:
             try:
                 expiry = self._get_nearest_expiry(inst_name)
