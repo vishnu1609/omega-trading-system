@@ -24,6 +24,7 @@ from core.cost_engine import leg_charges
 NEED_DAYS = 40            # same bar as the second-lot experiment
 QUOTE_WINDOW_MIN = 10     # a quote further away than this does not count
 HEDGE_WIDTH = {"NIFTY": 100, "BANKNIFTY": 300, "SENSEX": 200}
+LOT_FIX_DAY = "2026-12-25"      # wrong lot sizes before this were a bug, since fixed
 SENSEX_25_FROM = "2027-01-01"   # first day the nearest SENSEX expiry (7 Jan) has a lot of 25
 _LEG = re.compile(r"(BANKNIFTY|NIFTY|SENSEX)(\d+)(CE|PE)")
 
@@ -156,13 +157,16 @@ def _checks(r: Report) -> list[tuple[str, bool | None, str]]:
     n, days = len(r.trades), r.by("day")
     if not n:
         return [("There are trades to check", False, "No index option trades are saved yet")]
-    bad = sum(not t.lots_ok for t in r.trades)
+    since = [t for t in r.trades if t.day >= LOT_FIX_DAY]
+    bad = sum(not t.lots_ok for t in since)
     real, best = r.total("real"), max(days.values())
     quoted = sum(t.quoted for t in r.trades)
     rs = lambda v: f"{'-' if v < 0 else ''}₹{abs(v):,.0f}"
     return [
-        ("The exchange would accept every order", bad == 0,
-         f"{bad} of {n} trades were not a whole number of lots" if bad else f"All {n} were whole lots"),
+        ("The exchange would accept every order", bool(since) and bad == 0,
+         f"{bad} of {len(since)} trades since the lot-size fix were not a whole number of lots" if bad
+         else f"All {len(since)} since the lot-size fix were whole lots" if since
+         else "No trades since the lot-size fix yet"),
         ("It makes money after every cost", real > 0, f"{rs(real)} after charges and spreads"),
         ("It doesn't depend on one good day", real - max(best, 0) > 0,
          f"Without the best day: {rs(real - max(best, 0))}"),

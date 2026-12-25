@@ -56,14 +56,17 @@ def test_spread_pays_charges_and_spread_on_both_legs(tmp_path):
 
 
 def test_ready_only_when_every_check_passes(tmp_path):
-    def trades(days, pnl=6500.0, qty=65):
-        return [("NIFTY26000CE", "LONG", "CE", qty, 100.0, 200.0, pnl, f"2026-{m:02}-{d:02}T10:00:00+05:30",
-                 f"2026-{m:02}-{d:02}T10:10:00+05:30", "omega_complete", 0.0)
+    def trades(days, pnl=6500.0, qty=65, year=2027):
+        return [("NIFTY26000CE", "LONG", "CE", qty, 100.0, 200.0, pnl, f"{year}-{m:02}-{d:02}T10:00:00+05:30",
+                 f"{year}-{m:02}-{d:02}T10:10:00+05:30", "omega_complete", 0.0)
                 for m, d in [(1 + i // 20, 1 + i % 20) for i in range(days)]]
     def quotes(ts):
         return [(x[8], "NIFTY", 26000.0, "CE", 200, 199, 201) for x in ts]
     for i, (ts, want) in enumerate([(trades(40), True), (trades(39), False), (trades(40, -100.0), False),
-                                    (trades(40, qty=30), False), ([], False)]):
+                                    (trades(40, qty=30), False), ([], False),
+                                    # wrong lots from before the fix do not count against it, or for it
+                                    (trades(3, qty=30, year=2026) + trades(40), True),
+                                    (trades(40, year=2026), False)]):
         folder = tmp_path / str(i)
         folder.mkdir()
         assert run(*books(folder, ts, quotes(ts)), LOTS).ready is want
