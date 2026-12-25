@@ -46,6 +46,8 @@ class InstrumentMaster:
     def __init__(self) -> None:
         self._instruments: list[Instrument] = []
         self._by_id: dict[str, Instrument] = {}
+        # (exchange, security id) -> option; ids repeat across exchanges and segments
+        self._options: dict[tuple[str, str], Instrument] = {}
         self._cache_path = CACHE_DIR / f"scrip_master_{date.today().isoformat()}.csv"
 
     @property
@@ -77,6 +79,7 @@ class InstrumentMaster:
     def _parse_csv(self, path: Path) -> int:
         self._instruments.clear()
         self._by_id.clear()
+        self._options.clear()
 
         with open(path, encoding="utf-8", errors="replace") as f:
             reader = csv.DictReader(f)
@@ -111,6 +114,8 @@ class InstrumentMaster:
                     )
                     self._instruments.append(inst)
                     self._by_id[inst.security_id] = inst
+                    if opt_type and inst.instrument_type in ("OPTIDX", "OPTSTK"):
+                        self._options[(inst.exchange_segment, inst.security_id)] = inst
                 except Exception:
                     continue
 
@@ -129,6 +134,26 @@ class InstrumentMaster:
                     and inst.option_type == option_type.upper()):
                 return inst.security_id
         return None
+
+    def contract_lot(self, security_id: str, exchange_segment: str) -> int:
+        """Lot size of one option contract, or 0 if it is not in the file."""
+        inst = self._options.get((exchange_segment.split("_")[0].upper(), str(security_id)))
+        return inst.lot_size if inst else 0
+
+    def underlying_lot(self, underlying: str, expiry: str | date | None = None) -> int:
+        """Lot size for an underlying's `expiry`, or its nearest one; 0 if unknown.
+
+        The name must match exactly ("NIFTY" is also part of "BANKNIFTY"), and the
+        lot belongs to the expiry: SENSEX is 20 up to 31 Dec 2026 and 25 after it.
+        """
+        if isinstance(expiry, str):
+            expiry = date.fromisoformat(expiry[:10]) if expiry else None
+        name, today = underlying.upper(), date.today()
+        lots = {i.expiry_date: i.lot_size for i in self._options.values()
+                if i.expiry_date and i.trading_symbol.split("-")[0].upper() == name}
+        if expiry:
+            return lots.get(expiry, 0)
+        return lots[min(d for d in lots if d >= today)] if any(d >= today for d in lots) else 0
 
     def get_by_id(self, security_id: str) -> Instrument | None:
         return self._by_id.get(security_id)

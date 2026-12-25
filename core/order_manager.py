@@ -134,6 +134,10 @@ class OrderManager:
         )
 
         resp = self._place_with_retry(order)
+        if resp and resp.status == "REJECTED":
+            log.error("Entry REJECTED: %s %s qty=%d (id=%s) %s", signal.side, signal.symbol,
+                      signal.quantity, resp.order_id, resp.raw)
+            return None   # nothing was bought, so no position may be opened
         if resp:
             managed = ManagedOrder(
                 signal=signal,

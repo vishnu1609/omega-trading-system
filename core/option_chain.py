@@ -96,11 +96,10 @@ class OptionChainResolver:
         if not self._instrument_master:
             return fallback
         try:
-            results = self._instrument_master.search(underlying, option_type="CE")
-            if results:
-                lot = results[0].lot_size
-                if lot > 0:
-                    return lot
+            lot = self._instrument_master.underlying_lot(
+                underlying, self.get_nearest_expiry(underlying) or None)
+            if lot > 0:
+                return lot
         except Exception as e:
             log.debug("Instrument master lot_size lookup failed for %s: %s", underlying, e)
         return fallback

@@ -727,13 +727,7 @@ class OmegaStrategy:
                         return
 
         inst_cfg = self.instruments.get(inst_name, {})
-        lot_size = inst_cfg.get("lot_size", 65)
-        # Prefer instrument master (daily Dhan CSV) for lot size — handles SEBI transitions
-        if self.option_chain:
-            im_lot = self.option_chain.resolve_lot_size(inst_name, fallback=lot_size)
-            if im_lot != lot_size:
-                log.info("LOT SIZE: %s instrument master=%d (config=%d) — using master", inst_name, im_lot, lot_size)
-                lot_size = im_lot
+        lot_size = self._entry_lot_size(inst_name)
         conf_lots = {"HIGH": 2, "MEDIUM": 1, "LOW": 0}.get(confidence, 1) if self.mode == "paper" else self.default_qty_lots
         if conf_lots == 0:
             log.info("LOW CONFIDENCE SKIP: %s %s — not trading LOW confidence signals", side, symbol)
@@ -1092,7 +1086,8 @@ class OmegaStrategy:
                     avg_loss_r=exp["avg_loss_inr"],
                     capital=self.guardrails.capital if self.guardrails else 100000,
                 )
-                max_qty_by_kelly = int(kelly_size / max(entry_price, 1)) if entry_price > 0 else quantity
+                max_qty_by_kelly = (int(kelly_size / max(entry_price, 1)) // lot_size * lot_size
+                                    if entry_price > 0 else quantity)
                 if max_qty_by_kelly < quantity and max_qty_by_kelly >= lot_size:
                     log.info("Kelly sizing: %d → %d (win=%.0f%%, avg win ₹%.0f, avg loss ₹%.0f)",
                              quantity, max_qty_by_kelly,
@@ -1104,7 +1099,7 @@ class OmegaStrategy:
                 size_mod = self.memory.get_position_size_modifier(trade_symbol)
                 if size_mod < 1.0:
                     original_qty = quantity
-                    quantity = max(int(quantity * size_mod), inst_cfg.get("lot_size", 65))
+                    quantity = max(int(quantity * size_mod) // lot_size * lot_size, lot_size)
                     signal.quantity = quantity
                     log.info("Position size reduced by memory: %d → %d", original_qty, quantity)
 
@@ -1352,7 +1347,7 @@ class OmegaStrategy:
             return
 
         inst_cfg = self.instruments.get(inst_name, {})
-        lot_size = inst_cfg.get("lot_size", 65)
+        lot_size = self._entry_lot_size(inst_name)
         spread_conf = payload.get("confidence", "MEDIUM")
         conf_lots = {"HIGH": 3, "MEDIUM": 2, "LOW": 1}.get(spread_conf, 1) if self.mode == "paper" else self.default_qty_lots
         if lot_size >= 50 and conf_lots > 1:
@@ -1667,7 +1662,7 @@ class OmegaStrategy:
             return
 
         inst_cfg = self.instruments.get(inst_name, {})
-        lot_size = inst_cfg.get("lot_size", 65)
+        lot_size = self._entry_lot_size(inst_name)
         quantity = lot_size  # 1 lot for straddles — naked sell risk
 
         # VIX gate
@@ -2168,7 +2163,7 @@ class OmegaStrategy:
                          trail_eval["detail"])
 
             # --- 2. SCALE-OUT IN 3 TRANCHES ---
-            lot_size = self._get_lot_size(pos.symbol)
+            lot_size = self._get_lot_size(pos.symbol, pos.security_id, pos.exchange_segment)
             tranche_1_pct = {"HIGH": 10.0, "MEDIUM": 8.0, "LOW": 6.0}.get(pos.confidence, 6.0)
             tranche_2_pct = {"HIGH": 18.0, "MEDIUM": 14.0, "LOW": 10.0}.get(pos.confidence, 10.0)
 
@@ -2383,11 +2378,28 @@ class OmegaStrategy:
             return ltp >= decayed_tp
         return ltp <= decayed_tp
 
-    def _get_lot_size(self, symbol: str) -> int:
+    def _entry_lot_size(self, inst_name: str) -> int:
+        """Lot for a new trade: the daily contract file first, then instruments.yaml."""
+        configured = self.instruments.get(inst_name, {}).get("lot_size", 65)
+        resolve = getattr(self.option_chain, "resolve_lot_size", None)
+        lot = resolve(inst_name, fallback=configured) if resolve else configured
+        if lot != configured:
+            log.info("LOT SIZE: %s contract file=%d (config=%d), using the file",
+                     inst_name, lot, configured)
+        return lot
+
+    def _get_lot_size(self, symbol: str, security_id: str = "",
+                      exchange_segment: str = "") -> int:
+        """Lot of a contract already held."""
+        master = getattr(self.option_chain, "_instrument_master", None)
+        lot = master.contract_lot(security_id, exchange_segment) if master and security_id else 0
+        if lot > 0:
+            return lot
         upper = symbol.upper()
-        for name, cfg in self.instruments.items():
-            if name in upper:
-                return cfg.get("lot_size", 65)
+        # longest name first: "NIFTY" is also inside "BANKNIFTY"
+        for name in sorted(self.instruments, key=len, reverse=True):
+            if name.upper() in upper:
+                return self.instruments[name].get("lot_size", 65)
         return 65
 
     allow_new_spreads = True   # set from settings; open spreads are managed either way

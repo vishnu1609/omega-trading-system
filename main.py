@@ -249,6 +249,8 @@ def main() -> None:
     instrument_master = InstrumentMaster()
     instrument_master.download_and_parse()
     option_chain = OptionChainResolver(instrument_master=instrument_master)
+    if isinstance(broker, PaperBroker):
+        broker.instrument_master = instrument_master
     log.info("Option chain resolver initialized (Dhan API + instrument master: %d instruments)",
              len(instrument_master._instruments) if hasattr(instrument_master, '_instruments') else 0)
 
@@ -308,7 +310,8 @@ def main() -> None:
             strategy.second_lot = SecondLot(
                 broker, live_feed, stop_pct=second_cfg.get("stop_pct", 50),
                 hold_until=session_cfg.get("square_off_time", "15:10"),
-                lots={k.upper(): v["lot_size"] for k, v in instruments.items() if v.get("lot_size")},
+                lots={k.upper(): option_chain.resolve_lot_size(k, fallback=v["lot_size"])
+                      for k, v in instruments.items() if v.get("lot_size")},
                 max_daily_loss=risk_cfg.get("max_daily_loss", 0), notify=tg.send)
             log.info("Second lot experiment on: %s (records only, sends no orders)",
                      strategy.second_lot.rule)
