@@ -36,3 +36,6 @@ backtest/optimization_results.csv
 .DS_Store
 Thumbs.db
 data/*.pid
+
+# Private results written by scripts/reality_check.py
+reports/reality_check.html
