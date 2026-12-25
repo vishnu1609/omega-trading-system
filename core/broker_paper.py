@@ -115,6 +115,7 @@ class PaperBroker(BrokerBase):
         self._counter = 0
         self.live_feed = None
         self.data_broker = None
+        self.instrument_master = None   # set to refuse quantities the exchange would refuse
         self._ltp_cache: dict[str, float] = {}
         self._ltp_ts: dict[str, float] = {}
         self._rate_limited_until: float = 0
@@ -122,6 +123,13 @@ class PaperBroker(BrokerBase):
     def place_order(self, order: Order) -> OrderResponse:
         self._counter += 1
         oid = f"PAPER-{self._counter:06d}"
+
+        refused = self._refusal(order)
+        if refused:
+            log.error("[PAPER] REJECTED: %s %s qty=%d: %s", order.transaction_type,
+                      order.security_id, order.quantity, refused)
+            return OrderResponse(order_id=oid, status="REJECTED", fill_price=0,
+                                 fill_quantity=0, raw={"orderId": oid, "reason": refused})
 
         if order.order_type == "STOP_LOSS" and order.trigger_price > 0:
             self._pending_sl[oid] = {
@@ -191,6 +199,20 @@ class PaperBroker(BrokerBase):
             fill_quantity=order.quantity,
             raw=record,
         )
+
+    def _refusal(self, order: Order) -> str:
+        """Why an exchange would refuse this order, or "" if it would not."""
+        if order.quantity <= 0:
+            return "quantity must be above zero"
+        lot = (self.instrument_master.contract_lot(order.security_id, order.exchange_segment)
+               if self.instrument_master else 0)
+        if lot > 0 and order.quantity % lot:
+            pos = self._positions.get(order.security_id, {})
+            held = pos.get("buy_qty", 0) - pos.get("sell_qty", 0)
+            closing = held > 0 if order.transaction_type == "SELL" else held < 0
+            if not closing:   # never trap a position opened under older rules
+                return f"not a whole number of lots (lot is {lot})"
+        return ""
 
     def modify_order(self, order_id: str, **kwargs: Any) -> OrderResponse:
         if order_id in self._pending_sl:
