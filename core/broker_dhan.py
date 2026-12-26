@@ -72,6 +72,10 @@ class DhanBroker(BrokerBase):
         self._request_count: int = 0
         self._error_count: int = 0
 
+    def update_token(self, token: str) -> None:
+        self.access_token = token
+        self._client.headers["access-token"] = token
+
     def validate_token(self) -> bool:
         try:
             self.get_funds()

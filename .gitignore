@@ -39,3 +39,6 @@ data/*.pid
 
 # Private results written by scripts/reality_check.py
 reports/reality_check.html
+
+# May hold a Dhan token, written by core/token_keeper.py
+.dhan_renewal*

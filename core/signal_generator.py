@@ -451,6 +451,10 @@ class SignalGenerator:
         self.guardrails = None  # set externally via set_guardrails()
         self.calendar = None    # set externally via set_calendar()
 
+    def update_token(self, token: str) -> None:
+        self.access_token = token
+        self._session.headers["access-token"] = token
+
     def set_guardrails(self, guardrails) -> None:
         from core.guardrails import Guardrails
         self.guardrails: Guardrails = guardrails

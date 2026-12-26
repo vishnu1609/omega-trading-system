@@ -155,6 +155,11 @@ def _next_session() -> str:
     return day.isoformat()
 
 
+def _current_token() -> str:
+    import os
+    return os.environ.get("DHAN_ACCESS_TOKEN", "")
+
+
 def _token_hours_remaining() -> float:
     import base64 as _b64, os as _os, time as _time
     tok = _os.environ.get("DHAN_ACCESS_TOKEN", "")
@@ -370,6 +375,8 @@ async def api_option_chain(underlying: str, expiry: str = ""):
             os.environ.get("DHAN_ACCESS_TOKEN", ""),
             os.environ.get("DHAN_CLIENT_ID", ""))
         _bot["_oc_resolver"] = resolver
+    elif resolver._token != (token := _current_token()):
+        resolver.update_token(token)
     if not expiry:
         expiry = resolver.get_nearest_expiry(underlying)
     if not expiry:

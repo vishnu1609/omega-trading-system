@@ -38,6 +38,7 @@ from core.greeks import compute_greeks, dte_from_expiry
 from core.option_chain import OptionChainResolver
 from core.instrument_master import InstrumentMaster
 from core.signal_generator import SignalGenerator
+from core.token_keeper import TokenKeeper
 from core.trade_memory import TradeMemory
 from core.wallet import Wallet
 from webhook.dashboard import update_state, register_bot
@@ -474,47 +475,23 @@ def main() -> None:
     _sessions_ended = False
 
     def _broker_heartbeat():
-        import os, requests as _req
         fail_count = 0
         while not shutdown_event.is_set():
             try:
                 broker.get_available_margin()
                 if fail_count > 0:
                     log.info("Broker heartbeat recovered after %d failures", fail_count)
-                    if _signals_frozen.is_set():
-                        _signals_frozen.clear()
-                        log.info("Signals unfrozen — broker connection restored")
+                if _signals_frozen.is_set():
+                    _signals_frozen.clear()
+                    log.info("Signals unfrozen — broker connection restored")
                 fail_count = 0
             except BrokerAuthError:
                 if not _signals_frozen.is_set():
                     _signals_frozen.set()
-                    log.critical("DH-901: Token expired — attempting auto-renewal")
-                    try:
-                        token = os.environ.get("DHAN_ACCESS_TOKEN", "")
-                        cid = os.environ.get("DHAN_CLIENT_ID", "")
-                        resp = _req.get("https://api.dhan.co/v2/RenewToken",
-                                        headers={"access-token": token, "client-id": cid},
-                                        timeout=10)
-                        if resp.status_code == 200:
-                            new_token = resp.json().get("access_token", "")
-                            if new_token:
-                                os.environ["DHAN_ACCESS_TOKEN"] = new_token
-                                option_chain.update_token(new_token)
-                                live_feed.update_token(new_token)
-                                if hasattr(broker, '_client'):
-                                    broker._client.headers["access-token"] = new_token
-                                _signals_frozen.clear()
-                                log.info("Token auto-renewed successfully")
-                                tg.send("TOKEN RENEWED\nDhan access token refreshed automatically")
-                            else:
-                                raise Exception("Empty token in response")
-                        else:
-                            raise Exception(f"Renew failed: {resp.status_code}")
-                    except Exception as renew_err:
-                        log.critical("Token auto-renewal failed: %s", renew_err)
-                        tg.error("DH-901_MID_SESSION", Exception(
-                            "CRITICAL: Token expired & auto-renew failed. "
-                            "Renew at api.dhan.co and restart."))
+                    log.critical("DH-901: Dhan refused the token, no new trades until it is replaced")
+                    tg.error("DH-901_MID_SESSION", Exception(
+                        "CRITICAL: Dhan refused the access token. Create a new one on "
+                        "web.dhan.co and paste it into .env."))
             except Exception:
                 fail_count += 1
                 if fail_count >= 3:
@@ -527,6 +504,14 @@ def main() -> None:
 
     heartbeat_thread = threading.Thread(target=_broker_heartbeat, daemon=True)
     heartbeat_thread.start()
+
+    def _use_token(token: str) -> None:
+        dhan = getattr(broker, "data_broker", None) or broker
+        for part in (dhan, option_chain, live_feed, sig_gen):
+            if part is not None:
+                part.update_token(token)
+
+    TokenKeeper(Path(__file__).parent / ".env", _use_token, tg.send).start(shutdown_event)
 
     log.info("Entering main loop — waiting for signals...")
     monitor_interval = 1

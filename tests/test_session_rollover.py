@@ -54,7 +54,7 @@ def test_square_off_runs_again_after_overnight_rollover(tmp_path, monkeypatch):
                         lambda: ({"strategy": {"mode": "paper"}}, {"instruments": {}}))
     for name in ("DhanBroker", "InstrumentMaster", "OptionChainResolver", "LiveFeed",
                  "Wallet", "OmegaStrategy", "SignalGenerator", "MarketCalendar",
-                 "ChainCollector", "TradeMemory", "_AlertClass", "OrderManager",
+                 "ChainCollector", "TradeMemory", "TokenKeeper", "_AlertClass", "OrderManager",
                  "RiskEngine", "uvicorn", "update_state", "register_bot", "signal",
                  "setup_logging", "generate_daily_report", "save_daily_report"):
         monkeypatch.setattr(main, name, MagicMock())

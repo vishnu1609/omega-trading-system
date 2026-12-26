@@ -443,11 +443,16 @@ class LiveFeed:
         self._fatal_error = False
         data_access.ok()
         if self._ws_feed:
-            try:
-                self._ws_feed.close_connection()
-            except Exception:
-                pass
+            # closing waits on the socket with no time limit; never hold up the caller
+            threading.Thread(target=self._close_ws, args=(self._ws_feed,), daemon=True).start()
         log.info("LiveFeed token updated — WebSocket will reconnect with new token")
+
+    @staticmethod
+    def _close_ws(feed) -> None:
+        try:
+            feed.close_connection()
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._running = False
