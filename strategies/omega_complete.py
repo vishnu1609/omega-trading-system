@@ -306,6 +306,7 @@ class OmegaStrategy:
                 "supertrend_dir": payload.get("supertrend_dir", ""),
                 "volatility_regime": payload.get("volatility_regime", "NORMAL"),
                 "score_details": payload.get("score_details", {}),
+                "chain_filters": payload.get("chain_filters", {}),
             }
             db.record_signal(
                 symbol=payload.get("symbol", ""),
@@ -386,6 +387,30 @@ class OmegaStrategy:
         if reasons:
             log.info("MEMORY: %+.1f score — %s", adj, "; ".join(reasons))
         return adj, ""
+
+    def _note_chain_filters(self, payload: dict, inst_name: str | None, side: str) -> None:
+        """Note what the put/call and max-pain filters would block. Never blocks."""
+        if not (self.guardrails and self.option_chain and inst_name):
+            return
+        try:
+            expiry = self.option_chain.get_nearest_expiry(inst_name)
+            if not expiry:
+                return
+            pcr = self.option_chain.compute_pcr(inst_name, expiry)
+            max_pain = self.option_chain.compute_max_pain(inst_name, expiry)
+            vix = payload.get("india_vix", 0) or (self._day_context or {}).get("vix", {}).get("vix", 0)
+            checks = {
+                "PCR": self.guardrails.check_pcr_filter(pcr, "LONG", f"{inst_name} {side}"),
+                "MAX_PAIN": self.guardrails.check_max_pain_filter(
+                    inst_name, payload.get("close", 0), max_pain, india_vix=vix, expiry=expiry),
+            }
+            would_block = [name for name, check in checks.items() if not check]
+            payload["chain_filters"] = {"pcr": pcr, "max_pain": max_pain, "would_block": would_block}
+            if would_block:
+                log.info("FILTER NOTE (not blocking): %s %s would be blocked by %s",
+                         side, inst_name, ", ".join(would_block))
+        except Exception as e:
+            log.warning("Put/call and max-pain note failed: %s", e)
 
     def _get_underlying_ltp(self, symbol: str) -> float:
         """Extract underlying name from option symbol and fetch its price."""
@@ -601,39 +626,9 @@ class OmegaStrategy:
                 self._record_signal_audit(payload, "BLOCKED_CHOP", chop_check.reason)
                 return
 
-        # --- PCR sentiment filter (research: neutral 0.85-1.15, block extremes) ---
-        direction_pre = "LONG" if side.startswith("BUY") else "SHORT"
+        # Put/call ratio and max pain: record-only until there is proof they help
         inst_name = self._resolve_instrument(symbol)
-        if self.guardrails and self.option_chain and inst_name:
-            try:
-                expiry = self._get_nearest_expiry(inst_name)
-                if expiry:
-                    pcr = self.option_chain.compute_pcr(inst_name, expiry)
-                    if pcr > 0:
-                        pcr_check = self.guardrails.check_pcr_filter(pcr, direction_pre, symbol)
-                        if not pcr_check:
-                            log.info("PCR FILTER: %s", pcr_check.reason)
-                            self._record_signal_audit(payload, "BLOCKED_PCR", pcr_check.reason)
-                            return
-
-                    # --- Max pain proximity filter (expiry day only) ---
-                    inst_cfg_mp = self.instruments.get(inst_name, {})
-                    mp_lot = inst_cfg_mp.get("lot_size", 65)
-                    max_pain = self.option_chain.compute_max_pain(inst_name, expiry, lot_size=mp_lot)
-                    if max_pain > 0:
-                        spot = payload.get("close", 0) or sl * 100 if sl and sl < 50 else 0
-                        india_vix_mp = payload.get("india_vix", 0)
-                        if not india_vix_mp and self._day_context:
-                            india_vix_mp = self._day_context.get("vix", {}).get("vix", 0)
-                        if spot > 0:
-                            mp_check = self.guardrails.check_max_pain_filter(
-                                inst_name, spot, max_pain, india_vix=india_vix_mp)
-                            if not mp_check:
-                                log.info("MAX PAIN FILTER: %s", mp_check.reason)
-                                self._record_signal_audit(payload, "BLOCKED_MAX_PAIN", mp_check.reason)
-                                return
-            except Exception as e:
-                log.debug("PCR/MaxPain filter skipped: %s", e)
+        self._note_chain_filters(payload, inst_name, side)
 
         # --- Multi-timeframe RSI filter ---
         rsi_5m = payload.get("rsi", 50)
@@ -1666,7 +1661,7 @@ class OmegaStrategy:
         quantity = lot_size  # 1 lot for straddles — naked sell risk
 
         # VIX gate
-        india_vix = payload.get("india_vix", 0) or self._day_context.get("vix", {}).get("vix", 0)
+        india_vix = payload.get("india_vix", 0) or (self._day_context or {}).get("vix", {}).get("vix", 0)
         if india_vix < cfg["vix_min"] or india_vix > cfg["vix_max"]:
             log.info("STRADDLE BLOCKED: VIX=%.1f outside [%.0f-%.0f] band",
                      india_vix, cfg["vix_min"], cfg["vix_max"])
@@ -2167,7 +2162,10 @@ class OmegaStrategy:
             tranche_1_pct = {"HIGH": 10.0, "MEDIUM": 8.0, "LOW": 6.0}.get(pos.confidence, 6.0)
             tranche_2_pct = {"HIGH": 18.0, "MEDIUM": 14.0, "LOW": 10.0}.get(pos.confidence, 10.0)
 
-            if pos.tranche_exits == 0 and profit_pct >= tranche_1_pct:
+            # a spread is only ever closed whole: a part exit would leave its bought leg behind
+            if pos.is_spread:
+                pass
+            elif pos.tranche_exits == 0 and profit_pct >= tranche_1_pct:
                 exit_qty = max(lot_size, (pos.quantity // 3) // lot_size * lot_size)
                 if exit_qty < pos.quantity:
                     log.info("TRANCHE 1: %s %s profit=%.1f%% ≥ %.0f%% — exit %d of %d @ %.2f",

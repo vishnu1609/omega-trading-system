@@ -37,7 +37,7 @@ instruments:
     strike_step: 100
     tick_size: 0.05
     dhan_security_id: "51"
-    expiry_day: "friday"
+    expiry_day: "thursday"
     symbol_prefix: "SENSEX"
     session_start: "09:15"
     session_end: "15:30"

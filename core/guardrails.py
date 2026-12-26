@@ -24,7 +24,7 @@ EXPIRY_DAYS = {
     "NIFTY": 1,       # Tuesday = weekday 1 (weekly expiry moved from Thu→Tue, Sep 2025 SEBI circular)
     "BANKNIFTY": -1,   # Monthly only (last Tuesday) — weekly discontinued Nov 2024; -1 = use calendar
     "FINNIFTY": -1,    # Monthly only — weekly discontinued Nov 2024; -1 = use calendar
-    "SENSEX": 4,      # Friday = weekday 4 (weekly expiry — only BSE weekly left)
+    "SENSEX": 3,      # Thursday = weekday 3 (weekly expiry — only BSE weekly left)
     "BANKEX": -1,      # Monthly only — weekly discontinued Nov 2024; -1 = use calendar
 }
 
@@ -526,7 +526,8 @@ class Guardrails:
 
     def check_max_pain_filter(self, underlying: str, spot_price: float,
                               max_pain_strike: int,
-                              india_vix: float = 0.0) -> GuardrailResult:
+                              india_vix: float = 0.0,
+                              expiry: str = "") -> GuardrailResult:
         """On expiry day, block directional trades when spot is near max pain.
 
         Research: BANKNIFTY closes within 100pts of max pain 60% of the time.
@@ -539,10 +540,7 @@ class Guardrails:
 
         now = datetime.now(IST)
         base = underlying.upper()
-        expiry_day = EXPIRY_DAYS.get(base)
-        if expiry_day is None or expiry_day < 0:
-            return PASS
-        if now.weekday() != expiry_day:
+        if expiry != now.strftime("%Y-%m-%d"):
             return PASS
 
         distance = abs(spot_price - max_pain_strike)
