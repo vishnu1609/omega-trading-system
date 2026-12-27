@@ -7,12 +7,15 @@ Maintains a thread-safe LTP cache keyed by "segment:security_id".
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import ssl
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
 
 try:
     import certifi
@@ -31,6 +34,7 @@ except ImportError:
 from core.dhan_access import data_access
 
 log = logging.getLogger(__name__)
+IST = ZoneInfo("Asia/Kolkata")
 
 EXCHANGE_SEG_MAP = {
     "IDX_I": 0,
@@ -57,6 +61,8 @@ DATA_TIMEOUT = 90
 MAX_RECONNECT_ATTEMPTS = 10
 BASE_RECONNECT_DELAY = 5
 MAX_RECONNECT_DELAY = 60
+WS_FRESH_SEC = 10      # REST polls at full speed when the WebSocket is quieter than this
+REST_BACKUP_SEC = 8    # REST polling interval while the WebSocket is delivering prices
 FATAL_RETRY_SEC = 600   # wait after Dhan rejects the WebSocket (429, no plan)
 
 
@@ -77,6 +83,8 @@ class LiveFeed:
         self._running = False
 
         self._last_tick_time: float = 0
+        self._last_ws_tick: float = 0
+        self._ws_open_since: float = 0
         self._tick_count: int = 0
         self._tick_count_1m: int = 0
         self._tick_window_start: float = 0
@@ -119,7 +127,7 @@ class LiveFeed:
             return []
 
         ws_instruments = []
-        for seg_int, sec_id, sub_type in self._subscribed:
+        for seg_int, sec_id, sub_type in tuple(self._subscribed):
             ws_seg = seg_int
             if sub_type == 15:
                 mode = MF.Ticker
@@ -158,55 +166,17 @@ class LiveFeed:
             try:
                 dhan_ctx = DhanContext(self._client_id, self._token)
 
-                def _on_ticks(feed, data):
-                    if data and isinstance(data, dict):
-                        self._process_ws_tick(data)
-
-                def _on_close(feed):
-                    log.warning("WebSocket on_close fired")
-                    self._ws_connected = False
-
-                def _on_error(feed, error):
-                    err_str = str(error)
-                    if self._is_fatal_error(err_str):
-                        log.error("WebSocket fatal error: %s — switching to REST only", err_str)
-                        self._fatal_error = True
-                        self._fatal_reason = err_str
-                        self._ws_connected = False
-                        self._mode = "rest_only"
-
-                self._ws_feed = MF(
-                    dhan_ctx, ws_instruments, "v2",
-                    on_ticks=_on_ticks,
-                    on_close=_on_close,
-                    on_error=_on_error,
-                )
+                feed = self._ws_feed = MF(dhan_ctx, ws_instruments, "v2", on_close=self._on_ws_refused)
                 log.info("WebSocket MarketFeed connecting with %d instruments...", len(ws_instruments))
-                self._ws_connected = True
-                self._connected = True
-                self._mode = "websocket"
-
                 try:
-                    self._ws_feed.run_forever()
-                except Exception as e:
-                    err_str = str(e)
-                    if self._is_fatal_error(err_str):
-                        log.error("WebSocket fatal error: %s — switching to REST only", err_str)
-                        self._fatal_error = True
-                        self._fatal_reason = err_str
-                        self._ws_connected = False
-                        self._mode = "rest_only"
-                        continue
-                    if "connection" in err_str.lower() or "closed" in err_str.lower():
-                        log.warning("WebSocket disconnected: %s", err_str)
-                    else:
-                        log.warning("WebSocket run_forever exited: %s", err_str)
-                self._ws_connected = False
+                    feed.loop.run_until_complete(self._read_ws(feed, set(ws_instruments)))
+                finally:
+                    self._ws_connected = False
+                    feed.loop.close()
 
             except Exception as e:
                 err_str = str(e)
-                log.warning("WebSocket connection failed: %s", err_str)
-                self._ws_connected = False
+                log.warning("WebSocket disconnected: %s", err_str)
                 self._mode = "rest_fallback"
 
                 if self._is_fatal_error(err_str):
@@ -220,7 +190,42 @@ class LiveFeed:
                 delay = min(BASE_RECONNECT_DELAY * (2 ** min(self._reconnect_count - 1, 5)),
                             MAX_RECONNECT_DELAY)
                 log.info("WebSocket reconnecting in %ds (attempt %d)", delay, self._reconnect_count)
-                time.sleep(delay)
+                self._wait(delay)
+
+    async def _read_ws(self, feed, sent: set[tuple]) -> None:
+        """Connect, then read prices until the socket drops, the token changes or the feed stops.
+
+        dhanhq's run_forever() only connects and returns, so the reading happens here.
+        """
+        try:
+            await feed.connect()
+            self._ws_open_since = time.time()
+            self._ws_connected = True
+            log.info("WebSocket connected")
+            missed = set(self._build_ws_instruments()) - sent   # added while connecting
+            if missed:
+                feed.subscribe_symbols(list(missed))
+            while self._running and feed.access_token == self._token:
+                data = await feed.get_instrument_data()
+                if isinstance(data, dict):
+                    self._process_ws_tick(data)
+        finally:
+            self._ws_connected = False
+            if feed.ws:
+                await feed.ws.close()
+
+    @staticmethod
+    def _on_ws_refused(feed) -> None:
+        """dhanhq calls this when Dhan sends a disconnect packet."""
+        raise ConnectionError("closed by Dhan")
+
+    def _drop_ws(self) -> None:
+        """Ask the socket to close without waiting for it."""
+        feed = self._ws_feed
+        try:
+            asyncio.run_coroutine_threadsafe(feed.ws.close(), feed.loop)
+        except Exception:
+            pass
 
     def _wait(self, seconds: float) -> None:
         """Sleep that ends early when the feed stops or gets a new token."""
@@ -231,7 +236,9 @@ class LiveFeed:
     def _process_ws_tick(self, data: dict) -> None:
         """Process a tick from the WebSocket MarketFeed."""
         now = time.time()
-        self._last_tick_time = now
+        self._last_tick_time = self._last_ws_tick = now
+        self._connected = True
+        self._mode = "websocket"
         self._tick_count += 1
         self._tick_count_1m += 1
         self._reconnect_count = 0
@@ -253,17 +260,18 @@ class LiveFeed:
             with self._lock:
                 self._ltp[key] = float(ltp)
 
+        # each packet type carries only some fields: keep the others
+        fields = {"open": "open", "high": "high", "low": "low", "close": "close",
+                  "prev_close": "close", "volume": "volume", "oi": "oi", "OI": "oi"}
         with self._lock:
-            self._quotes[key] = {
-                "ltp": float(ltp) if ltp else 0,
-                "open": float(data.get("open", 0)),
-                "high": float(data.get("high", 0)),
-                "low": float(data.get("low", 0)),
-                "close": float(data.get("close", data.get("prev_close", 0))),
-                "volume": int(data.get("volume", 0)),
-                "oi": int(data.get("oi", data.get("OI", 0))),
-                "timestamp": now,
-            }
+            quote = self._quotes.setdefault(key, dict.fromkeys(
+                ("ltp", "open", "high", "low", "close", "volume", "oi"), 0))
+            if ltp and float(ltp) > 0:
+                quote["ltp"] = float(ltp)
+            for src, dst in fields.items():
+                if src in data:
+                    quote[dst] = float(data[src])
+            quote["timestamp"] = now
 
     def _rest_poll_loop(self) -> None:
         """REST fallback — polls when WebSocket is down or as supplement."""
@@ -281,18 +289,16 @@ class LiveFeed:
         rate_limit_backoff = 0
 
         while self._running:
-            if self._ws_connected:
-                time.sleep(8)
-                continue
-
             if not self._subscribed or data_access.paused():
                 time.sleep(2)
                 continue
 
-            self._mode = "rest_fallback" if self._mode != "rest_only" else "rest_only"
+            streaming = self._ws_streaming()
+            if not streaming and self._mode != "rest_only":
+                self._mode = "rest_fallback"
 
             by_seg: dict[str, list[int]] = defaultdict(list)
-            for seg_int, sec_id, _ in self._subscribed:
+            for seg_int, sec_id, _ in tuple(self._subscribed):
                 seg_str = seg_map.get(seg_int, str(seg_int))
                 by_seg[seg_str].append(int(sec_id))
 
@@ -340,9 +346,12 @@ class LiveFeed:
                 fail_streak += 1
                 if fail_streak == 1 or fail_streak % 30 == 0:
                     log.warning("LiveFeed REST error: %s", e)
-                self._connected = False
+                self._connected = streaming
 
-            time.sleep(2)
+            time.sleep(REST_BACKUP_SEC if streaming else 2)
+
+    def _ws_streaming(self) -> bool:
+        return self._ws_connected and time.time() - self._last_ws_tick < WS_FRESH_SEC
 
     def _health_loop(self) -> None:
         """Monitor feed health, detect stalls."""
@@ -350,17 +359,15 @@ class LiveFeed:
             time.sleep(HEALTH_CHECK_INTERVAL)
             if not self._running:
                 break
-            if self._last_tick_time <= 0:
-                continue
-            elapsed = time.time() - self._last_tick_time
-            if elapsed > DATA_TIMEOUT and self._ws_connected:
-                log.error("Data stall: no ticks for %.0fs — forcing WebSocket reconnect", elapsed)
-                self._ws_connected = False
-                if self._ws_feed:
-                    try:
-                        self._ws_feed.close_connection()
-                    except Exception:
-                        pass
+            quiet = time.time() - max(self._last_ws_tick, self._ws_open_since)
+            if self._ws_connected and quiet > DATA_TIMEOUT and self._market_open():
+                log.error("Data stall: no WebSocket prices for %.0fs, reconnecting", quiet)
+                self._drop_ws()
+
+    @staticmethod
+    def _market_open() -> bool:
+        now = datetime.now(IST)
+        return now.weekday() < 5 and dtime(9, 15) <= now.time() < dtime(15, 30)
 
     @staticmethod
     def _is_fatal_error(error_str: str) -> bool:
@@ -442,27 +449,14 @@ class LiveFeed:
         self._ws_connected = False
         self._fatal_error = False
         data_access.ok()
-        if self._ws_feed:
-            # closing waits on the socket with no time limit; never hold up the caller
-            threading.Thread(target=self._close_ws, args=(self._ws_feed,), daemon=True).start()
+        self._drop_ws()
         log.info("LiveFeed token updated — WebSocket will reconnect with new token")
-
-    @staticmethod
-    def _close_ws(feed) -> None:
-        try:
-            feed.close_connection()
-        except Exception:
-            pass
 
     def stop(self) -> None:
         self._running = False
         self._connected = False
         self._ws_connected = False
-        if self._ws_feed:
-            try:
-                self._ws_feed.close_connection()
-            except Exception:
-                pass
+        self._drop_ws()
         log.info("LiveFeed stopped")
 
     def get_health_metrics(self) -> dict:
