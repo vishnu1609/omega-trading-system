@@ -40,6 +40,9 @@ class FakeBroker(PaperBroker):
     def get_ltp(self, security_id, exchange_segment):
         return self.prices.get(security_id, 0.0)
 
+    def fresh_ltp(self, security_id, exchange_segment):
+        return {CE: 110.0, PE: 100.0, "1": 60.0, "2": 30.0, "2001": 100.0}.get(security_id, 60.0)
+
     def place_order(self, order):
         if order.security_id in self.fail_sids:
             raise oc_auth_error()

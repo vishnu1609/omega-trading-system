@@ -963,6 +963,34 @@ class OmegaStrategy:
             self._record_signal_audit(payload, "BLOCKED", reason=f"no_security_id:{trade_symbol}")
             return
 
+        correlated = {"NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX", "BANKEX"}
+        if inst_name and inst_name.upper() in correlated:
+            same_index = False
+            corr_count = 0
+            for pos in self.pm.open_positions:
+                pos_base = None
+                for c in correlated:
+                    if c in pos.symbol.upper():
+                        pos_base = c
+                        break
+                if pos_base:
+                    if pos_base == inst_name.upper() and pos.direction == direction:
+                        same_index = True
+                    if pos.direction == direction:
+                        corr_count += 1
+            if same_index:
+                log.warning("Same-index position blocked: %s %s already open", direction, inst_name)
+                return
+            if corr_count >= 1:
+                log.warning("CORRELATED LIMIT: %s %s blocked — %d same-direction index position(s) already open "
+                            "(NIFTY/BN/SENSEX ~90%% correlated, treating as single portfolio bet)",
+                            direction, inst_name, corr_count)
+                return
+
+        if not self._refresh_price(contract, payload):
+            return
+        entry_price = contract.ltp
+
         # ── LOT FLOOR: capital affordability check ──
         avail_capital = 0.0
         if self.wallet:
@@ -1010,30 +1038,6 @@ class OmegaStrategy:
             sl=sl,
             strike=strike,
         )
-
-        correlated = {"NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX", "BANKEX"}
-        if inst_name and inst_name.upper() in correlated:
-            same_index = False
-            corr_count = 0
-            for pos in self.pm.open_positions:
-                pos_base = None
-                for c in correlated:
-                    if c in pos.symbol.upper():
-                        pos_base = c
-                        break
-                if pos_base:
-                    if pos_base == inst_name.upper() and pos.direction == direction:
-                        same_index = True
-                    if pos.direction == direction:
-                        corr_count += 1
-            if same_index:
-                log.warning("Same-index position blocked: %s %s already open", direction, inst_name)
-                return
-            if corr_count >= 1:
-                log.warning("CORRELATED LIMIT: %s %s blocked — %d same-direction index position(s) already open "
-                            "(NIFTY/BN/SENSEX ~90%% correlated, treating as single portfolio bet)",
-                            direction, inst_name, corr_count)
-                return
 
         if self.guardrails and entry_price > 0:
             sl_pct = DYNAMIC_SLTP_LEVELS.get(confidence, DYNAMIC_SLTP_LEVELS["MEDIUM"])[0]["sl_pct"] / 100
@@ -1134,6 +1138,11 @@ class OmegaStrategy:
                 moneyness_pct=moneyness,
                 dte_days=dte_from_expiry(contract.expiry) if contract.expiry else 30,
             )
+
+        # the checks above can take seconds, so price the order again
+        if not self._refresh_price(contract, payload):
+            return
+        entry_price = signal.price = contract.ltp
 
         resp = self.om.place_entry(signal, self.re, instrument=inst_name)
         if not resp:
@@ -1324,6 +1333,32 @@ class OmegaStrategy:
             score=score,
         )
 
+    def _refresh_price(self, contract: OptionContract, payload: dict) -> bool:
+        """Put the live price on the contract. False (trade skipped) when there is none.
+
+        The option chain is cached for up to 5 minutes, so its price must never be traded on.
+        """
+        price = 0.0
+        try:
+            if self.live_feed:
+                price = self.live_feed.fresh_ltp(contract.security_id, contract.exchange_segment)
+            if price <= 0:
+                price = self.broker.fresh_ltp(contract.security_id, contract.exchange_segment)
+        except Exception as e:
+            log.warning("Live price request failed for %s: %s", contract.trade_symbol, e)
+        if price <= 0:
+            log.warning("TRADE SKIPPED: no live price for %s", contract.trade_symbol)
+            self._record_signal_audit(payload, "BLOCKED_NO_LIVE_PRICE", contract.trade_symbol)
+            return False
+        if abs(price - contract.ltp) > 0.02 * price:
+            log.info("LIVE PRICE: %s chain ₹%.2f → live ₹%.2f",
+                     contract.trade_symbol, contract.ltp, price)
+        if contract.bid > 0 and contract.ask > 0:   # keep the spread, centred on the live price
+            half = min((contract.ask - contract.bid) / 2, price / 2)
+            contract.bid, contract.ask = price - half, price + half
+        contract.ltp = price
+        return True
+
     def _handle_exit(self, symbol: str, strategy: str) -> None:
         # SIGNAL_EXIT disabled — 0% win rate across 12 trades, -₹1,778 total loss
         # Trail SL handles all exits (58% WR, +₹3,767). Let positions ride.
@@ -1386,6 +1421,8 @@ class OmegaStrategy:
             return
 
         sell_contract, hedge_contract = spread
+        if not all(self._refresh_price(c, payload) for c in spread):
+            return
         net_credit = sell_contract.mid_price - hedge_contract.mid_price
         spread_width = abs(sell_contract.strike - hedge_contract.strike)
         max_loss_per_unit = spread_width - net_credit
@@ -1718,6 +1755,9 @@ class OmegaStrategy:
 
         if any(self.pm.get_position(c.security_id) for c in (ce_contract, pe_contract)):
             log.info("STRADDLE BLOCKED: already holding %s ATM contracts", inst_name)
+            return
+
+        if not all(self._refresh_price(c, payload) for c in (ce_contract, pe_contract)):
             return
 
         combined_premium = ce_contract.mid_price + pe_contract.mid_price

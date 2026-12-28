@@ -74,6 +74,7 @@ class LiveFeed:
         self._token = access_token or os.environ.get("DHAN_ACCESS_TOKEN", "")
         self._lock = threading.Lock()
         self._ltp: dict[str, float] = {}
+        self._ltp_at: dict[str, float] = {}   # when each price arrived
         self._quotes: dict[str, dict] = {}
         self._subscribed: set[tuple[int, str, int]] = set()
         self._ws_feed = None
@@ -259,6 +260,7 @@ class LiveFeed:
         if ltp and float(ltp) > 0:
             with self._lock:
                 self._ltp[key] = float(ltp)
+                self._ltp_at[key] = now
 
         # each packet type carries only some fields: keep the others
         fields = {"open": "open", "high": "high", "low": "low", "close": "close",
@@ -305,6 +307,7 @@ class LiveFeed:
             payload = dict(by_seg)
 
             session.headers["access-token"] = self._token
+            asked = time.time()
             try:
                 resp = session.post(LTP_URL, json=payload, timeout=3)
                 if resp.status_code == 200:
@@ -325,7 +328,10 @@ class LiveFeed:
                                     if ltp > 0:
                                         key = f"{seg_str}:{sec_id}"
                                         with self._lock:
-                                            self._ltp[key] = float(ltp)
+                                            # a slow reply must not replace a newer streamed price
+                                            if asked >= self._ltp_at.get(key, 0):
+                                                self._ltp[key] = float(ltp)
+                                                self._ltp_at[key] = asked
                                         self._tick_count += 1
                                         self._tick_count_1m += 1
                 elif resp.status_code == 429:
@@ -388,6 +394,19 @@ class LiveFeed:
                     return v
         return 0.0
 
+    def fresh_ltp(self, security_id: str, exchange_segment: str,
+                  max_age: float = 3.0, wait: float = 3.0) -> float:
+        """A price that arrived in the last `max_age` seconds, waiting up to `wait` for one; else 0."""
+        self.subscribe([(EXCHANGE_SEG_MAP.get(exchange_segment, 2), security_id, 15)])
+        key, end = f"{exchange_segment}:{security_id}", time.time() + wait
+        while True:
+            with self._lock:
+                if time.time() - self._ltp_at.get(key, 0) <= max_age:
+                    return self._ltp.get(key, 0.0)
+            if not self._running or time.time() >= end:
+                return 0.0
+            time.sleep(0.05)
+
     def get_quote(self, security_id: str, exchange_segment: str = "") -> dict:
         key = f"{exchange_segment}:{security_id}" if exchange_segment else None
         with self._lock:
@@ -442,6 +461,7 @@ class LiveFeed:
             key = f"{seg_str}:{sec_id}"
             with self._lock:
                 self._ltp.pop(key, None)
+                self._ltp_at.pop(key, None)
                 self._quotes.pop(key, None)
 
     def update_token(self, token: str) -> None:

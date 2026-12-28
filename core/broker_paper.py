@@ -355,6 +355,12 @@ class PaperBroker(BrokerBase):
                 self._ltp_ts[cache_key] = now
         return self._ltp_cache.get(cache_key, 0.0)
 
+    def fresh_ltp(self, security_id: str, exchange_segment: str) -> float:
+        """Ask Dhan now, never the cache. 0 when there is no answer."""
+        if not self.data_broker or time.time() < self._rate_limited_until:
+            return 0.0
+        return self.data_broker.get_ltp(security_id, exchange_segment)
+
     def get_option_chain(self, underlying_id: str, expiry: str,
                          exchange_segment: str = "NSE_FNO") -> list[dict]:
         if self.data_broker:

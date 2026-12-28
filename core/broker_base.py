@@ -120,6 +120,10 @@ class BrokerBase(ABC):
     def get_ltp(self, security_id: str, exchange_segment: str) -> float:
         ...
 
+    def fresh_ltp(self, security_id: str, exchange_segment: str) -> float:
+        """A price asked for now. Brokers that cache get_ltp must override this."""
+        return self.get_ltp(security_id, exchange_segment)
+
     @abstractmethod
     def get_option_chain(self, underlying_id: str, expiry: str,
                          exchange_segment: str) -> list[dict]:
