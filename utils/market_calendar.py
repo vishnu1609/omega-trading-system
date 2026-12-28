@@ -13,26 +13,19 @@ log = logging.getLogger(__name__)
 _CALENDAR_FILE = "config/market_holidays.json"
 _REFRESH_DAYS = 7
 
-NSE_HOLIDAYS_2026 = {
-    date(2026, 1, 26): "Republic Day",
-    date(2026, 2, 17): "Maha Shivaratri",
-    date(2026, 3, 14): "Holi",
-    date(2026, 3, 31): "Id-Ul-Fitr (Ramadan)",
-    date(2026, 4, 2): "Ram Navami",
-    date(2026, 4, 3): "Good Friday",
-    date(2026, 4, 14): "Dr. Ambedkar Jayanti",
-    date(2026, 5, 1): "Maharashtra Day",
-    date(2026, 6, 7): "Bakri Id (Eid ul-Adha)",
-    date(2026, 7, 7): "Muharram",
-    date(2026, 8, 15): "Independence Day",
-    date(2026, 8, 21): "Janmashtami",
-    date(2026, 9, 7): "Milad-un-Nabi",
-    date(2026, 10, 2): "Mahatma Gandhi Jayanti",
-    date(2026, 10, 20): "Dussehra",
-    date(2026, 11, 9): "Diwali (Lakshmi Puja)",
-    date(2026, 11, 10): "Diwali (Balipratipada)",
-    date(2026, 11, 30): "Guru Nanak Jayanti",
+# NSE circular NSE/FAOP/78112, 22 Dec 2026. 29 Oct is a holiday apart from the evening Muhurat session.
+NSE_HOLIDAYS = {
     date(2026, 12, 25): "Christmas",
+    date(2027, 1, 26): "Republic Day",
+    date(2027, 3, 10): "Id-Ul-Fitr (Ramadan Eid)",
+    date(2027, 3, 22): "Holi",
+    date(2027, 3, 26): "Good Friday",
+    date(2027, 4, 14): "Dr. Baba Saheb Ambedkar Jayanti",
+    date(2027, 4, 15): "Shri Ram Navami",
+    date(2027, 4, 19): "Shri Mahavir Jayanti",
+    date(2027, 5, 17): "Bakri Id",
+    date(2027, 6, 16): "Muharram",
+    date(2027, 10, 29): "Diwali Laxmi Pujan",
 }
 
 NSE_SESSION = (dt_time(9, 15), dt_time(15, 30))
@@ -85,10 +78,10 @@ class MarketCalendar:
 
     def __init__(self, base_path: str = "."):
         self._base = Path(base_path)
-        self._holidays: dict[date, str] = dict(NSE_HOLIDAYS_2026)
+        self._holidays: dict[date, str] = dict(NSE_HOLIDAYS)
         self._last_fetch: date | None = None
         self._load_cached()
-        self._try_refresh()
+        self.refresh_if_due()
 
     def _load_cached(self) -> None:
         path = self._base / _CALENDAR_FILE
@@ -125,18 +118,23 @@ class MarketCalendar:
             return True
         return (date.today() - self._last_fetch).days >= _REFRESH_DAYS
 
-    def _try_refresh(self) -> None:
+    def refresh_if_due(self) -> None:
         if not self._needs_refresh():
             return
         t = threading.Thread(target=self._refresh_async, daemon=True)
         t.start()
 
+    def _use(self, fetched: dict[date, str]) -> None:
+        """NSE's list replaces ours for the years it covers, so a moved holiday leaves no old date."""
+        years = {d.year for d in fetched}
+        self._holidays = {d: n for d, n in self._holidays.items() if d.year not in years} | fetched
+        self._last_fetch = date.today()
+        self._save_cache()
+
     def _refresh_async(self) -> None:
         fetched = _fetch_nse_holidays()
         if fetched:
-            self._holidays.update(fetched)
-            self._last_fetch = date.today()
-            self._save_cache()
+            self._use(fetched)
             log.info("Calendar refreshed from NSE — %d total holidays", len(self._holidays))
         else:
             log.warning("Calendar refresh failed — using cached/hardcoded holidays")
@@ -145,9 +143,7 @@ class MarketCalendar:
         """Force a synchronous refresh. Returns True if new data was fetched."""
         fetched = _fetch_nse_holidays()
         if fetched:
-            self._holidays.update(fetched)
-            self._last_fetch = date.today()
-            self._save_cache()
+            self._use(fetched)
             log.info("Calendar force-refreshed — %d total holidays", len(self._holidays))
             return True
         return False

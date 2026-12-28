@@ -31,7 +31,7 @@ try:
 except ImportError:
     pass
 
-from core.dhan_access import data_access
+from core.dhan_access import data_access, quote_gate
 
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -307,6 +307,7 @@ class LiveFeed:
             payload = dict(by_seg)
 
             session.headers["access-token"] = self._token
+            quote_gate.wait()
             asked = time.time()
             try:
                 resp = session.post(LTP_URL, json=payload, timeout=3)

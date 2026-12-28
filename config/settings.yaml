@@ -29,6 +29,7 @@ strategy:
 
 second_lot:                     # paper experiment: is the bot selling too early?
   enabled: true                 # notes 1 extra lot per option buy and holds it; sends no orders
+  count_from: "2026-12-29"      # day 1 of 40. 28 Dec is left out: 5 of its 9 buys had wrong prices
   stop_pct: 50                  # give up if the premium halves. Changing this restarts the 40-day count
 
 webhook:

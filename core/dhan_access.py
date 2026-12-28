@@ -46,4 +46,18 @@ class DataAccess:
         return time.time() < self._until
 
 
+class QuoteGate:
+    """Dhan allows one market price request a second for the whole account."""
+
+    def __init__(self, gap: float = 1.1) -> None:
+        self._gap, self._next, self._lock = gap, 0.0, threading.Lock()
+
+    def wait(self) -> None:
+        with self._lock:
+            turn = max(time.monotonic(), self._next)
+            self._next = turn + self._gap
+        time.sleep(max(0.0, turn - time.monotonic()))
+
+
 data_access = DataAccess()
+quote_gate = QuoteGate()

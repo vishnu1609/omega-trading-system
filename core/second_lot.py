@@ -109,12 +109,13 @@ def verdict(diffs: list[float]) -> dict:
 class SecondLot:
     def __init__(self, broker=None, live_feed=None, *, stop_pct: float = 50.0,
                  hold_until: str = "15:10", lots: dict[str, int] | None = None,
-                 max_daily_loss: float = 0, notify=None,
+                 max_daily_loss: float = 0, notify=None, count_from: str = "",
                  db_path: str | Path | None = None, source: str = "paper"):
         if not 0 < stop_pct <= 100:
             raise ValueError("second_lot.stop_pct must be above 0 and at most 100")
         datetime.strptime(hold_until, "%H:%M")
         self.broker, self.live_feed, self.notify = broker, live_feed, notify
+        self.count_from = str(count_from)     # earlier days stay on record but are not judged
         self.stop_pct, self.hold_until, self.lots = float(stop_pct), hold_until, lots or {}
         self.max_daily_loss, self.source = max_daily_loss, source
         self.rule = f"stop{self.stop_pct:g}-until{hold_until}"
@@ -287,7 +288,8 @@ class SecondLot:
 
     # ── read by the dashboard ──────────────────────────────────────────
     def summary(self, now: datetime | None = None) -> dict:
-        rows = self._rows()
+        saved = self._rows()
+        rows = [r for r in saved if r["day"] >= self.count_from]
         done = [r for r in rows if r["state"] == "done"]
         days: dict[str, dict] = {}
         for r in done:
@@ -305,7 +307,7 @@ class SecondLot:
             "looks": LOOKS, "pass_chance": PASS_CHANCE,
             "verdict": verdict([d["diff"] for d in listed]),
             "days": listed,
-            "pairs": rows[::-1][:200],
+            "pairs": saved[::-1][:200], "count_from": self.count_from,
             "void": sum(r["state"] == "void" for r in rows),
             "totals": {"pairs": len(done), "bot": round(sum(r["bot_pnl"] for r in done), 2),
                        "held": round(sum(r["held_pnl"] for r in done), 2)},

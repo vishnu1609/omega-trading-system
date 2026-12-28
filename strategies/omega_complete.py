@@ -1659,7 +1659,7 @@ class OmegaStrategy:
                     exit_reason=reason, strategy=pos.strategy,
                     balance_after=self.wallet.balance if self.wallet else 0,
                     r_multiple=pos.r_multiple(trade.pnl),
-                    charges=trade.charges,
+                    charges=trade.charges, security_id=pos.security_id,
                 )
                 db.delete_position(pos.security_id)
             except Exception as e:
@@ -2372,7 +2372,7 @@ class OmegaStrategy:
                                    duration=f"L{start_level}→L{pos.dynamic_level} SL={sl_pct_actual:.1f}% TP={tp_pct_actual:.1f}%")
                     try:
                         db = OmegaDB.get()
-                        db.upsert_position(
+                        db.update_position(
                             security_id=pos.security_id,
                             sl_price=pos.sl_price, trail_sl=pos.trail_sl,
                             tp_price=pos.tp_price, dynamic_level=pos.dynamic_level,
@@ -2494,7 +2494,8 @@ class OmegaStrategy:
                 exit_time=trade.exit_time.isoformat(),
                 exit_reason=trade.exit_reason, strategy=pos.strategy,
                 balance_after=self.wallet.balance if self.wallet else 0,
-                signal_confidence=pos.confidence, charges=trade.charges)
+                signal_confidence=pos.confidence, charges=trade.charges,
+                security_id=pos.security_id)
         except Exception as e:
             log.warning("DB partial exit record failed: %s", e)
 
@@ -2645,7 +2646,7 @@ class OmegaStrategy:
                     ensemble_regime=ctx.get("ensemble_regime", ""),
                     ensemble_confidence=ctx.get("ensemble_confidence", 0),
                     regime_aligned=ctx.get("regime_aligned", 1),
-                    charges=trade.charges,
+                    charges=trade.charges, security_id=pos.security_id,
                 )
                 db.delete_position(pos.security_id)
             except Exception as e:

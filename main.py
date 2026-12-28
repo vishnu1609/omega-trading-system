@@ -49,6 +49,7 @@ if _platform.system() == "Darwin":
     from utils.imessage_alert import IMessageAlert as _AlertClass
 else:
     from utils.telegram_alert import TelegramAlert as _AlertClass
+from core.price_check import DailyPriceCheck
 from utils.market_calendar import MarketCalendar
 from webhook.tv_receiver import app, signal_queue
 
@@ -112,6 +113,9 @@ def main() -> None:
     mode = "live" if args.live else settings.get("strategy", {}).get("mode", "paper")
 
     if mode == "live":
+        # Orders are booked as filled before Dhan confirms them, the quantity can be cut after
+        # the order is sent, and a resting stop order is not cancelled when the bot sells.
+        sys.exit("Live trading is locked: real order fills are not handled safely yet. Use paper mode.")
         print("\n" + "=" * 50)
         print("  WARNING: LIVE TRADING MODE")
         print("  Real money will be used for orders.")
@@ -262,6 +266,8 @@ def main() -> None:
         (0, "51", 15),   # SENSEX — LTP
     ]
     live_feed.start(index_instruments)
+    if isinstance(broker, PaperBroker):
+        broker.live_feed = live_feed     # without it every stop check asked Dhan for a price
     log.info("LiveFeed started — WebSocket subscribed to %d index instruments", len(index_instruments))
 
     wallet = Wallet(starting_capital=100_000.0)
@@ -313,7 +319,8 @@ def main() -> None:
                 hold_until=session_cfg.get("square_off_time", "15:10"),
                 lots={k.upper(): option_chain.resolve_lot_size(k, fallback=v["lot_size"])
                       for k, v in instruments.items() if v.get("lot_size")},
-                max_daily_loss=risk_cfg.get("max_daily_loss", 0), notify=tg.send)
+                max_daily_loss=risk_cfg.get("max_daily_loss", 0), notify=tg.send,
+                count_from=second_cfg.get("count_from", ""))
             log.info("Second lot experiment on: %s (records only, sends no orders)",
                      strategy.second_lot.rule)
         except Exception as e:
@@ -513,6 +520,11 @@ def main() -> None:
 
     TokenKeeper(Path(__file__).parent / ".env", _use_token, tg.send).start(shutdown_event)
 
+    dhan_data = getattr(broker, "data_broker", None) or broker
+    price_check = DailyPriceCheck(
+        lambda day: OmegaDB.get().get_trades(limit=200, date=day),
+        lambda sid, seg: dhan_data.minute_ranges(sid, seg, datetime.now(IST).date().isoformat()), tg.send)
+
     log.info("Entering main loop — waiting for signals...")
     monitor_interval = 1
     margin_sync_interval = 180  # sync broker margin every 3 minutes
@@ -538,6 +550,7 @@ def main() -> None:
                 guardrails.reset_daily()
                 wallet.reset_daily()
                 if sig_gen:
+                    sig_gen.calendar.refresh_if_due()
                     sig_gen._orb_levels.clear()
                     sig_gen._last_signal.clear()
                     sig_gen._trade_dir.clear()
@@ -665,6 +678,7 @@ def main() -> None:
             except Exception as dash_err:
                 log.debug("Dashboard state update failed: %s", dash_err)
 
+            price_check.tick()
             if re.all_sessions_done():
                 if not _sessions_ended:
                     _sessions_ended = True

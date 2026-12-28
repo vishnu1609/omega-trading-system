@@ -14,7 +14,9 @@ import logging
 import os
 import threading
 import time
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -27,6 +29,9 @@ from core.broker_base import (
     OrderResponse,
     PositionData,
 )
+from core.dhan_access import quote_gate
+
+IST = ZoneInfo("Asia/Kolkata")
 
 log = logging.getLogger(__name__)
 
@@ -219,10 +224,20 @@ class DhanBroker(BrokerBase):
         if not security_id or not str(security_id).isdigit():
             return 0.0
         payload = {exchange_segment: [int(security_id)]}
+        quote_gate.wait()
         data = self._request("POST", "/marketfeed/ltp", payload)
         seg_data = data.get("data", {}).get(exchange_segment, {})
         sid_data = seg_data.get(str(security_id), seg_data.get(security_id, {}))
         return float(sid_data.get("last_price", 0))
+
+    def minute_ranges(self, security_id: str, exchange_segment: str, day: str) -> dict[str, tuple[float, float]]:
+        """{"HH:MM": (high, low)} for one option on one day."""
+        data = self._request("POST", "/charts/intraday", {
+            "securityId": security_id, "exchangeSegment": exchange_segment, "instrument": "OPTIDX",
+            "interval": "1", "fromDate": day,
+            "toDate": (date.fromisoformat(day) + timedelta(days=1)).isoformat()})
+        return {datetime.fromtimestamp(t, IST).strftime("%H:%M"): (h, lo)
+                for t, h, lo in zip(data["timestamp"], data["high"], data["low"])}
 
     def get_option_chain(self, underlying_id: str, expiry: str,
                          exchange_segment: str = "IDX_I") -> list[dict]:

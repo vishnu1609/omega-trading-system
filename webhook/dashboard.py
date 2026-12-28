@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+from core import price_check
+
 IST = ZoneInfo("Asia/Kolkata")
 router = APIRouter()
 
@@ -228,6 +230,7 @@ async def api_state():
         "loss_cooldown_remaining": idx.get("loss_cooldown_remaining", 0),
         "csrf": _CSRF_TOKEN,
         "ml": _get_ml_info(),
+        "price_check": price_check.latest(),
         "chain_cache": _bot["option_chain"].cache_stats() if _bot.get("option_chain") else {},
     }
 
@@ -477,7 +480,7 @@ def api_second_lot():
     exp = cfg.get("second_lot", {})
     args = dict(stop_pct=exp.get("stop_pct", 50), hold_until=cfg["session"]["square_off_time"],
                 max_daily_loss=cfg["risk"]["max_daily_loss"])
-    live = running or SecondLot(**args)
+    live = running or SecondLot(**args, count_from=exp.get("count_from", ""))
     return {**live.summary(), "running": bool(running), "enabled": bool(exp.get("enabled")),
             "replay": SecondLot(**args, source="replay").summary()}
 

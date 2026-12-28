@@ -178,6 +178,7 @@ class OmegaDB:
             "ALTER TABLE trades ADD COLUMN regime_aligned INTEGER DEFAULT 1",
             # NULL = pnl is gross (trades before charges were deducted)
             "ALTER TABLE trades ADD COLUMN charges REAL",
+            "ALTER TABLE trades ADD COLUMN security_id TEXT",
         ]:
             try:
                 conn.execute(alter)
@@ -263,8 +264,8 @@ class OmegaDB:
             "strategy, balance_after, signal_score, signal_confidence, "
             "volatility_regime, adx_value, rsi_value, atr_value, volume_ratio, "
             "supertrend_dir, vwap_position, hold_minutes, r_multiple, "
-            "ensemble_regime, ensemble_confidence, regime_aligned, charges, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "ensemble_regime, ensemble_confidence, regime_aligned, charges, security_id, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (symbol, direction, option_type, quantity, entry_price, exit_price,
              pnl, entry_time, exit_time, exit_reason, strategy, balance_after,
              kwargs.get("signal_score", 0), kwargs.get("signal_confidence", "LOW"),
@@ -276,7 +277,7 @@ class OmegaDB:
              kwargs.get("ensemble_regime", ""),
              kwargs.get("ensemble_confidence", 0),
              kwargs.get("regime_aligned", 1),
-             kwargs.get("charges"),
+             kwargs.get("charges"), kwargs.get("security_id"),
              datetime.now(IST).isoformat()))
         self._conn().commit()
         return cur.lastrowid
@@ -329,6 +330,14 @@ class OmegaDB:
             f"INSERT INTO positions ({cols}) VALUES ({placeholders}) "
             f"ON CONFLICT(security_id) DO UPDATE SET {updates}",
             list(data.values()))
+        self._conn().commit()
+
+    def update_position(self, security_id: str, **data) -> None:
+        """Change some columns of a saved position. An upsert cannot: it needs every column."""
+        data = {k: v for k, v in data.items() if k in self._POSITION_COLUMNS}
+        self._conn().execute(
+            f"UPDATE positions SET {', '.join(f'{k}=?' for k in data)} WHERE security_id=?",
+            [*data.values(), security_id])
         self._conn().commit()
 
     def get_positions(self) -> list[dict]:

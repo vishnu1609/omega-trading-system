@@ -328,6 +328,8 @@ function attention() {
   if (!Object.values(S.index_prices || {}).some(v => v > 0))
     out.push([open ? 'down' : 'warn', 'No feed', `<b>${esc(f.data_access || 'No live prices from Dhan')}.</b> Index signals use Yahoo prices (SENSEX is about 15 minutes late), and spreads cannot open without Dhan option data. The bot retries every 5 minutes.`]);
   else if (open && !f.ws_connected) out.push(['warn', 'Slow feed', '<b>Live prices are being polled.</b> The WebSocket is not connected.']);
+  const pc = S.price_check || {};
+  if (pc.problems?.length) out.push(['down', 'Wrong price', `<b>${plural(pc.problems.length, 'price')} on ${longDay(pc.day)} did not match the market.</b> ${esc(pc.problems.join('; '))}. Don’t trust that day’s result.`]);
   if (S.loss_cooldown_remaining > 0) out.push(['warn', 'Cooldown', `<b>Paused after ${S.consecutive_losses} losses in a row.</b> Resumes in ${Math.ceil(S.loss_cooldown_remaining / 60)} min.`]);
   return out.length ? `<ul class="notes">${out.map(([t, k, m]) => `<li><span class="tag ${t}">${k}</span><span class="sec">${m}</span></li>`).join('')}</ul>` : '';
 }
@@ -459,7 +461,7 @@ const VIEWS = {
     };
     const key = '<div class="key"><span><i style="background:var(--gold)"></i>Holding on did better</span><span><i style="background:var(--ink-3)"></i>Bot’s exit did better</span></div>';
     const table = (days, foot) => `<div class="panel flush"><div class="scroll"><table><thead><tr><th>Day</th><th class="r">Pairs</th><th class="r">Bot’s exit</th><th class="r">Held on</th><th class="r">Difference</th></tr></thead><tbody>${days.map(x => `<tr><td>${longDay(x.day)}</td><td class="r">${x.pairs}</td><td class="r">${pl(x.bot, 0)}</td><td class="r">${pl(x.held, 0)}</td><td class="r"><b>${pnl(x.diff, 0)}</b></td></tr>`).join('')}${foot || ''}</tbody></table></div></div>`;
-    const say = {collecting:[v.days ? `Day ${v.days} of ${v.next_look}` : 'Waiting for the first trade', v.days ? `${plural(left, 'more trading day')} before this can be judged. Until then the numbers below are not a reason to act.` : `The count starts with the next option the bot buys. It needs ${v.next_look} trading days before it can be judged.`],
+    const say = {collecting:[v.days ? `Day ${v.days} of ${v.next_look}` : 'Waiting for the first trade', v.days ? `${plural(left, 'more trading day')} before this can be judged. Until then the numbers below are not a reason to act.` : `The count starts with the next option the bot buys${d.count_from ? `, from ${longDay(d.count_from)}` : ''}. It needs ${v.next_look} trading days before it can be judged.`],
       passed:['Passed: holding a second lot beat the bot’s exit', `Judged on the first ${v.judged_on} trading days, and still ahead without its best day. The next step is a small test, not full size.`],
       failed:['Failed: keep the bot’s own exits', `Judged on the first ${v.judged_on} trading days. Holding on did not beat selling by enough to trust.`]}[v.state];
     const size = v.judged_on || v.next_look, today = S.server_time.slice(0, 10), now = d.pairs.filter(p => p.state === 'open' && p.day === today);
