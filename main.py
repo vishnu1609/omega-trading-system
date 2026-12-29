@@ -49,6 +49,7 @@ if _platform.system() == "Darwin":
     from utils.imessage_alert import IMessageAlert as _AlertClass
 else:
     from utils.telegram_alert import TelegramAlert as _AlertClass
+from core.freeze_watch import FreezeWatch
 from core.price_check import DailyPriceCheck
 from utils.market_calendar import MarketCalendar
 from webhook.tv_receiver import app, signal_queue
@@ -525,6 +526,10 @@ def main() -> None:
         lambda day: OmegaDB.get().get_trades(limit=200, date=day),
         lambda sid, seg: dhan_data.minute_ranges(sid, seg, datetime.now(IST).date().isoformat()), tg.send)
 
+    freeze_watch = FreezeWatch(
+        sig_gen.calendar.is_trading_day if sig_gen else lambda d: d.weekday() < 5,
+        tg.send, Path(__file__).parent / "data" / "freezes.json")
+
     log.info("Entering main loop — waiting for signals...")
     monitor_interval = 1
     margin_sync_interval = 180  # sync broker margin every 3 minutes
@@ -542,6 +547,7 @@ def main() -> None:
 
     try:
         while not shutdown_event.is_set():
+            freeze_watch.tick(datetime.now(IST), pm.open_count)
             today = datetime.now(IST).date()
             if today != _last_trading_date:
                 log.info("New trading day detected: %s → %s", _last_trading_date, today)

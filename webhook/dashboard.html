@@ -328,6 +328,7 @@ function attention() {
   if (!Object.values(S.index_prices || {}).some(v => v > 0))
     out.push([open ? 'down' : 'warn', 'No feed', `<b>${esc(f.data_access || 'No live prices from Dhan')}.</b> Index signals use Yahoo prices (SENSEX is about 15 minutes late), and spreads cannot open without Dhan option data. The bot retries every 5 minutes.`]);
   else if (open && !f.ws_connected) out.push(['warn', 'Slow feed', '<b>Live prices are being polled.</b> The WebSocket is not connected.']);
+  if (S.frozen?.times) out.push(['warn', 'Frozen', `<b>The bot stopped running for ${S.frozen.minutes} min of today’s market hours.</b> Open trades were not watched then. Plug the Mac in and keep the lid open.`]);
   const pc = S.price_check || {};
   if (pc.problems?.length) out.push(['down', 'Wrong price', `<b>${plural(pc.problems.length, 'price')} on ${longDay(pc.day)} did not match the market.</b> ${esc(pc.problems.join('; '))}. Don’t trust that day’s result.`]);
   if (S.loss_cooldown_remaining > 0) out.push(['warn', 'Cooldown', `<b>Paused after ${S.consecutive_losses} losses in a row.</b> Resumes in ${Math.ceil(S.loss_cooldown_remaining / 60)} min.`]);

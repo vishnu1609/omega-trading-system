@@ -299,9 +299,11 @@ def test_size_rule_for_skipped_stops_still_applies(memory):
     assert memory.get_position_size_modifier("NIFTY26000CE") <= 0.5
 
 
-@pytest.mark.parametrize("modifier,blocked", [(-14, True), (0, False)])
-def test_learned_penalty_can_stop_a_borderline_signal(ml_env, memory, modifier, blocked):
-    memory._adaptive_rules = [rule({"signal_confidence": "MEDIUM"}, modifier)]
+@pytest.mark.parametrize("action", ["PENALIZE", "BLOCK"])
+def test_learned_rule_never_stops_a_signal(ml_env, memory, action):
+    memory._adaptive_rules = [rule({"signal_confidence": "MEDIUM"}, -14, action)]
+    ml_env.s.memory = memory
     ml_env.s.guardrails = None
     ml_env.s.process_signal(signal(side="BUY_CE", score=45, volatility_regime="NORMAL", adx=30))
-    assert ("BLOCKED_SCORE" in [r[1] for r in signal_rows(ml_env.ml)]) is blocked
+    assert "EXECUTED" in [r[1] for r in signal_rows(ml_env.ml)]
+    assert memory._adaptive_rules[0].hit_count > 0      # it matched, and only left a note

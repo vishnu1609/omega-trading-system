@@ -367,10 +367,10 @@ class OmegaStrategy:
             "regime_aligned": 1 if payload.get("regime_aligned", True) else 0,
         }
 
-    def _apply_memory(self, payload: dict, strategy: str) -> tuple[float, str]:
-        """(score change from learned rules, reason to block or "")."""
+    def _note_memory(self, payload: dict, strategy: str) -> None:
+        """Note what the learned rules would do. Never blocks: they rest on very few trades."""
         if not self.memory:
-            return 0.0, ""
+            return
         now = datetime.now(IST)
         ctx = {"symbol": payload["symbol"], "side": payload["side"], "strategy": strategy,
                "entry_hour": now.hour, "entry_day": now.weekday(),
@@ -381,12 +381,11 @@ class OmegaStrategy:
                "volatility_regime": payload.get("volatility_regime", "NORMAL")}
         blocked, reason = self.memory.should_block(**ctx)
         if blocked:
-            return 0.0, reason
+            log.info("MEMORY NOTE (not blocking): %s", reason)
         adj, reasons = self.memory.get_score_adjustment(**ctx)
-        adj = max(-15.0, min(15.0, adj))
         if reasons:
-            log.info("MEMORY: %+.1f score — %s", adj, "; ".join(reasons))
-        return adj, ""
+            log.info("MEMORY NOTE (not applied): %+.1f score — %s",
+                     max(-15.0, min(15.0, adj)), "; ".join(reasons))
 
     def _note_chain_filters(self, payload: dict, inst_name: str | None, side: str) -> None:
         """Note what the put/call and max-pain filters would block. Never blocks."""
@@ -651,14 +650,7 @@ class OmegaStrategy:
             payload["score"] = score
             log.info("CE PENALTY: -1 score (CE historically weaker, score=%.0f)", score)
 
-        adj, block_reason = self._apply_memory(payload, "omega_complete")
-        if block_reason:
-            log.warning("Trade blocked by memory: %s", block_reason)
-            self._record_signal_audit(payload, "BLOCKED_MEMORY", block_reason)
-            return
-        if adj:
-            score = payload.get("score", 0) + adj
-            payload["score"] = score
+        self._note_memory(payload, "omega_complete")
 
         min_score = 38 if self.mode == "paper" else 55
         vol_regime = payload.get("volatility_regime", "NORMAL")
@@ -1385,11 +1377,7 @@ class OmegaStrategy:
         quantity = lot_size * conf_lots
         strike_step = inst_cfg.get("strike_step", 50)
 
-        _, block_reason = self._apply_memory(payload, "omega_spread")
-        if block_reason:
-            log.warning("Spread blocked by memory: %s", block_reason)
-            self._record_signal_audit(payload, "BLOCKED_MEMORY", block_reason)
-            return
+        self._note_memory(payload, "omega_spread")
 
         if not self.option_chain:
             log.warning("No option chain resolver — cannot place spread")

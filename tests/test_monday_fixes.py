@@ -54,7 +54,7 @@ def test_filters_note_but_do_not_block(env, monkeypatch, broken):  # noqa: F811
             raise RuntimeError("chain down")
         return 0.5
     for name, value in {"resolve_delta_option": lambda **k: contract, "resolve_lot_size": lambda *a, **k: 65,
-                        "get_nearest_expiry": lambda n: "2026-12-29", "compute_pcr": pcr,
+                        "get_nearest_expiry": lambda n: "2099-12-29", "compute_pcr": pcr,
                         "compute_max_pain": lambda *a, **k: 26000}.items():
         monkeypatch.setattr(chain, name, value, raising=False)
     env.s.process_signal({"symbol": "NIFTY", "side": "BUY_CE", "close": 26000.0, "sl": 25900.0, "score": 80,

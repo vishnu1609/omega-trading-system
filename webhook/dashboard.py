@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from core import price_check
+from core import freeze_watch, price_check
 
 IST = ZoneInfo("Asia/Kolkata")
 router = APIRouter()
@@ -231,6 +231,7 @@ async def api_state():
         "csrf": _CSRF_TOKEN,
         "ml": _get_ml_info(),
         "price_check": price_check.latest(),
+        "frozen": freeze_watch.on_day(datetime.now(IST).date().isoformat()),
         "chain_cache": _bot["option_chain"].cache_stats() if _bot.get("option_chain") else {},
     }
 
