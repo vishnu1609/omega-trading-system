@@ -47,6 +47,9 @@ muse:                           # Meta's Muse: opinion on each opened trade, nev
   model: "muse-spark-1.3"
   max_calls_per_day: 40
 
+forecast:                       # morning up/down odds from news and world markets; never used for trading
+  enabled: true
+
 telegram:
   enabled: true
   bot_token: "${TELEGRAM_BOT_TOKEN}"

@@ -486,6 +486,13 @@ def api_second_lot():
             "replay": SecondLot(**args, source="replay").summary()}
 
 
+@router.get("/api/forecast")
+def api_forecast():
+    """The morning forecasts and how they turned out. Read only."""
+    from core import forecast
+    return forecast.summary()
+
+
 @router.get("/api/reverse_engine")
 async def api_reverse_engine():
     from core.reverse_engine import ReverseEngine

@@ -2355,9 +2355,7 @@ class OmegaStrategy:
                                 pos.sl_order_id = sl_resp.order_id
                         except Exception as e:
                             log.error("Level-up SL order sync failed: %s", e)
-                    self.tg.sl_hit(pos.symbol, 0, reason=f"LEVEL_UP_L{pos.dynamic_level}",
-                                   entry=pos.entry_price, exit_price=ltp,
-                                   duration=f"L{start_level}→L{pos.dynamic_level} SL={sl_pct_actual:.1f}% TP={tp_pct_actual:.1f}%")
+                    self._tell_still_open(pos, ltp, f"moved up to level {pos.dynamic_level}")
                     try:
                         db = OmegaDB.get()
                         db.update_position(
@@ -2373,9 +2371,7 @@ class OmegaStrategy:
                     pos.max_dynamic_level = pos.dynamic_level
                     log.info("ATR TRAIL MODE: %s %s passed L%d (profit=%.1f%%) — no more levels, ATR 1.5x trailing",
                              pos.direction, pos.symbol, pos.dynamic_level, profit_pct)
-                    self.tg.sl_hit(pos.symbol, 0, reason="ATR_TRAIL_MODE",
-                                   entry=pos.entry_price, exit_price=ltp,
-                                   duration=f"Past L{pos.dynamic_level}, ATR trailing")
+                    self._tell_still_open(pos, ltp, f"passed level {pos.dynamic_level}, the last one")
 
             elif not pos.is_spread and self._is_sl_skipped(pos, ltp):
                 log.critical("SL-SKIP FREEFALL: %s %s LTP=%.2f fell past SL=%.2f — "
@@ -2535,6 +2531,12 @@ class OmegaStrategy:
                 self._exit_spread(pos, ltp, "SQUARE_OFF")
             else:
                 self._exit_position(pos, ltp, "SQUARE_OFF")
+
+    def _tell_still_open(self, pos, ltp: float, what: str) -> None:
+        """A stop that moved is not a sale: say so, with the profit so far."""
+        gain = (ltp - pos.entry_price) * pos.quantity * (1 if pos.direction == "LONG" else -1)
+        self.tg.send(f"STILL OPEN: {pos.symbol} {what}\nProfit so far: Rs.{gain:+,.2f} before charges"
+                     f"\nEntry {pos.entry_price:.2f}, now {ltp:.2f}, stop now {pos.trail_sl:.2f}")
 
     def _exit_position(self, pos: Position, price: float, reason: str) -> None:
         _asset = getattr(pos, 'asset_type', 'options')

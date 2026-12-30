@@ -530,6 +530,14 @@ def main() -> None:
         sig_gen.calendar.is_trading_day if sig_gen else lambda d: d.weekday() < 5,
         tg.send, Path(__file__).parent / "data" / "freezes.json")
 
+    forecast = None
+    if settings.get("forecast", {}).get("enabled"):
+        from core.forecast import MorningForecast
+        forecast = MorningForecast(
+            freeze_watch.is_trading_day, dhan_data.index_bars,
+            api_key=resolve_env(muse_cfg.get("api_key", "")) if muse_cfg.get("enabled") else "",
+            model=muse_cfg.get("model", "muse-spark-1.3"))
+
     log.info("Entering main loop — waiting for signals...")
     monitor_interval = 1
     margin_sync_interval = 180  # sync broker margin every 3 minutes
@@ -548,6 +556,8 @@ def main() -> None:
     try:
         while not shutdown_event.is_set():
             freeze_watch.tick(datetime.now(IST), pm.open_count)
+            if forecast:
+                forecast.tick()
             today = datetime.now(IST).date()
             if today != _last_trading_date:
                 log.info("New trading day detected: %s → %s", _last_trading_date, today)

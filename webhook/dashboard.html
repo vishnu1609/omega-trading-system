@@ -220,12 +220,12 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
 (() => {
 let csrf = '__CSRF_TOKEN__';
 const $ = id => document.getElementById(id);
-const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance'],['second','Second lot']];
+const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance'],['forecast','Forecast'],['second','Second lot']];
 const MORE = [['signals','Signals'],['chain','Option chain'],['reverse','Trade review'],['risk','Risk'],['ml','ML engine'],['system','System'],['goal','Goal']];
 const opened = new Set();
 let filter = 'all', more = false;
 let S = null, P = null, view = 'overview', offline = false, armed = null;
-let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false}, second = {data:null, error:''};
+let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false}, second = {data:null, error:''}, outlook = {data:null, error:''};
 let perfKey = null, lastSwing = null, swingQuiet = 0;
 
 /* Formatting */
@@ -452,6 +452,25 @@ const VIEWS = {
       <section><h2>By exit reason</h2>${bars(P.by_reason, {label: k => WHY[k] || words(k)})}</section><section><h2>How the balance adds up</h2>${reconcile()}</section></div>`;
   },
 
+  forecast() {
+    const d = outlook.data;
+    if (!d) return head('Forecast') + `<div class="panel flush">${outlook.error ? empty('Could not load the forecast', esc(outlook.error)) : empty('Loading', 'Reading the saved forecasts.')}</div>`;
+    const today = S.server_time.slice(0, 10), t = d.days[0], rule = d.rule, WHO = {muse:'Muse, reading the news', formula:'Fixed formula'};
+    const pct = v => `${n(v * 100, 0)}%`, lean = v => v > .5 ? 'Up' : v < .5 ? 'Down' : 'No call';
+    const move = v => v == null ? '<span class="muted">Waiting</span>' : `<span class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${n(v, 2)}%</span>`;
+    const track = who => { const r = d.record[who]; return [WHO[who], !r.calls ? 'Nothing scored yet' : `${r.right} right of ${plural(r.calls, 'call')}${r.state === 'collecting' ? '' : r.state === 'passed' ? ': passed' : ': no better than a coin'}`]; };
+    const odds = t ? `<div class="panel flush"><div class="scroll"><table><thead><tr><th>Index</th>${Object.keys(t.by).map(w => `<th class="r">${WHO[w]}</th>`).join('')}<th class="r">What happened</th></tr></thead><tbody>${Object.keys(t.by.formula.up).map(k => `<tr><td>${esc(k)}</td>${Object.values(t.by).map(b => `<td class="r"><b>${lean(b.up[k])}</b><small>${pct(b.up[k])} chance up</small></td>`).join('')}<td class="r">${move(t.moves?.[k])}</td></tr>`).join('')}</tbody></table></div></div>` : '';
+    return head('Forecast', '<span class="tag">Advice only</span>') +
+      `<p class="sec">Each trading morning at ${rule.start}, this writes down the chance that each index is higher at ${rule.to} than at ${rule.from}, then checks itself after the close. It never changes a trade.</p>` +
+      (t ? `<section><h2>${t.day === today ? 'Today' : longDay(t.day)}</h2>${odds}
+        <div class="panel">${facts([...Object.entries(t.by).map(([w, b]) => [WHO[w], esc(b.reason)]), ...(t.by.muse?.events?.length ? [['Events in the news', t.by.muse.events.map(esc).join('<br>')]] : []), ...(t.note ? [['Note', esc(t.note)]] : []), ['Made at', t.made_at.slice(11, 16)]])}</div></section>` : `<div class="panel flush">${empty('No forecast yet', `The first one is made at ${rule.start} on the next trading day.`)}</div>`) +
+      `<div class="two"><section><h2>Track record</h2><div class="panel">${facts([track('muse'), track('formula'), ['To pass', `${rule.pass} right in the first ${rule.look} calls on ${esc(rule.judge)}. A coin gets about ${rule.look / 2}.`]])}</div></section>` +
+      (t ? `<section><h2>World markets that morning</h2><div class="panel">${facts(Object.entries(t.markets).map(([k, v]) => [esc(k), `${n(v.price)} ${move(v.change_pct)}`]))}</div></section></div>
+        <section><h2>Levels from the day before</h2><div class="panel flush"><div class="scroll"><table><thead><tr><th>Index</th><th class="r">Support</th><th class="r">Low</th><th class="r">Pivot</th><th class="r">Close</th><th class="r">High</th><th class="r">Resistance</th></tr></thead><tbody>${Object.entries(t.levels).map(([k, v]) => `<tr><td>${esc(k)}</td>${['support', 'low', 'pivot', 'close', 'high', 'resistance'].map(f => `<td class="r">${n(v[f])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></div></section>
+        <section><h2>Headlines it read</h2><div class="panel flush"><ul class="log">${t.headlines.slice(0, 15).map(h => `<li><div>${esc(h.title)}<small>${esc(h.source)}, ${h.at.slice(11, 16)}</small></div></li>`).join('')}</ul></div></section>` : '</div>') +
+      (d.days.length > 1 ? `<section><h2>Earlier days, ${esc(rule.judge)}</h2><div class="panel flush"><div class="scroll"><table><thead><tr><th>Day</th><th class="r">Muse</th><th class="r">Formula</th><th class="r">What happened</th></tr></thead><tbody>${d.days.slice(1).map(x => `<tr><td>${longDay(x.day)}</td>${['muse', 'formula'].map(w => `<td class="r">${x.by[w] ? `${lean(x.by[w].up[rule.judge])} ${pct(x.by[w].up[rule.judge])}` : '–'}</td>`).join('')}<td class="r">${move(x.moves?.[rule.judge])}</td></tr>`).join('')}</tbody></table></div></div></section>` : '');
+  },
+
   second() {
     const d = second.data;
     if (!d) return head('Second lot') + `<div class="panel flush">${second.error ? empty('Could not load the experiment', esc(second.error)) : empty('Loading', 'Reading the saved pairs.')}</div>`;
@@ -569,7 +588,7 @@ function chrome() {
 }
 function clock() { const c = $('clock'); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', {timeZone:'Asia/Kolkata'}) + ' IST'; }
 function toast(msg) { const t = $('toast'); t.className = 'toast'; t.textContent = msg; clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; t.textContent = ''; }, 4000); }
-function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); if (v === 'second') loadSecond().then(() => { if (view === 'second') paint(true); }); }
+function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); if (v === 'forecast') loadOutlook().then(() => { if (view === 'forecast') paint(true); }); if (v === 'second') loadSecond().then(() => { if (view === 'second') paint(true); }); }
 
 /* Data */
 async function getJson(url, opts) { const r = await fetch(url, opts); if (!r.ok) throw new Error(`Server error ${r.status}`); return r.json(); }
@@ -580,6 +599,7 @@ async function poll() {
     const key = `${(S.closed_trades || []).length}|${S.wallet?.balance}`;
     if (key !== perfKey) { P = await getJson('/api/performance', {signal: AbortSignal.timeout(8000)}); perfKey = key; }
     if (view === 'second') await loadSecond();
+    if (view === 'forecast') await loadOutlook();
     swing();
   } catch (e) { offline = true; }
   if (S) { chrome(); paint(); } else $('view').innerHTML = empty('The bot is not responding', 'Start it with main.py. This page will reconnect by itself.');
@@ -590,6 +610,9 @@ function swing() {
   if (!(S.positions || []).length || Math.abs(d) < 500 || Date.now() < swingQuiet) return;
   swingQuiet = Date.now() + 3e4; toast(`Open P&L moved ${pnl(d, 0)}`);
   if ('Notification' in window && Notification.permission === 'granted') new Notification('Omega Trading', {body:`Open P&L moved ${pnl(d, 0)}`});
+}
+async function loadOutlook() {
+  try { outlook = {data: await getJson('/api/forecast', {signal: AbortSignal.timeout(8000)}), error:''}; } catch (e) { outlook.error = /404/.test(e.message) ? 'The bot is still running the older version. Restart it to start the forecast.' : e.message; }
 }
 async function loadSecond() {
   try { second = {data: await getJson('/api/second_lot', {signal: AbortSignal.timeout(8000)}), error:''}; } catch (e) { second.error = /404/.test(e.message) ? 'The bot is still running the older version. Restart it to start the experiment.' : e.message; }

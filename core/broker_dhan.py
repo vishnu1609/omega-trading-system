@@ -239,6 +239,15 @@ class DhanBroker(BrokerBase):
         return {datetime.fromtimestamp(t, IST).strftime("%H:%M"): (h, lo)
                 for t, h, lo in zip(data["timestamp"], data["high"], data["low"])}
 
+    def index_bars(self, security_id: str, from_day: str, to_day: str) -> dict[tuple[str, str], tuple]:
+        """{("YYYY-MM-DD", "HH:MM"): (open, high, low, close)} for an index; `to_day` is not included."""
+        data = self._request("POST", "/charts/intraday", {
+            "securityId": security_id, "exchangeSegment": "IDX_I", "instrument": "INDEX",
+            "interval": "1", "fromDate": from_day, "toDate": to_day})
+        rows = zip(data["timestamp"], data["open"], data["high"], data["low"], data["close"])
+        return {tuple(datetime.fromtimestamp(t, IST).strftime("%Y-%m-%d %H:%M").split()): tuple(ohlc)
+                for t, *ohlc in rows}
+
     def get_option_chain(self, underlying_id: str, expiry: str,
                          exchange_segment: str = "IDX_I") -> list[dict]:
         payload = {
