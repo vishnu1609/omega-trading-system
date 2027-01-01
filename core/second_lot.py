@@ -111,7 +111,7 @@ class SecondLot:
                  hold_until: str = "15:10", lots: dict[str, int] | None = None,
                  max_daily_loss: float = 0, notify=None, count_from: str = "",
                  db_path: str | Path | None = None, source: str = "paper",
-                 lot_of=None):
+                 lot_of=None, gap_days=None):
         if not 0 < stop_pct <= 100:
             raise ValueError("second_lot.stop_pct must be above 0 and at most 100")
         datetime.strptime(hold_until, "%H:%M")
@@ -119,6 +119,7 @@ class SecondLot:
         self.count_from = str(count_from)     # earlier days stay on record but are not judged
         self.stop_pct, self.hold_until, self.lots = float(stop_pct), hold_until, lots or {}
         self.max_daily_loss, self.source = max_daily_loss, source
+        self.gap_days = gap_days      # days the bot was off too long to be a fair test
         self.lot_of = lot_of          # lot of one contract: it can differ between expiries
         self.rule = f"stop{self.stop_pct:g}-until{hold_until}"
         self._db = str(db_path or DB_PATH)
@@ -293,7 +294,9 @@ class SecondLot:
     # ── read by the dashboard ──────────────────────────────────────────
     def summary(self, now: datetime | None = None) -> dict:
         saved = self._rows()
-        rows = [r for r in saved if r["day"] >= self.count_from]
+        counted = [r for r in saved if r["day"] >= self.count_from]
+        gaps = self.gap_days() if self.gap_days else {}
+        rows = [r for r in counted if r["day"] not in gaps]
         done = [r for r in rows if r["state"] == "done"]
         days: dict[str, dict] = {}
         for r in done:
@@ -312,6 +315,7 @@ class SecondLot:
             "verdict": verdict([d["diff"] for d in listed]),
             "days": listed,
             "pairs": saved[::-1][:200], "count_from": self.count_from,
+            "left_out": [{"day": d, "minutes": gaps[d]} for d in sorted({r["day"] for r in counted} & set(gaps))],
             "void": sum(r["state"] == "void" for r in rows),
             "totals": {"pairs": len(done), "bot": round(sum(r["bot_pnl"] for r in done), 2),
                        "held": round(sum(r["held_pnl"] for r in done), 2)},

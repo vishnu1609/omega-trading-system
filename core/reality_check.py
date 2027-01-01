@@ -138,7 +138,8 @@ def check_trade(t: dict, lots: dict[str, int], quotes: Quotes) -> Checked | None
         charges=round(charges - (t["charges"] or 0), 2), spread=round(cost, 2), quoted=quoted)
 
 
-def run(trades_db: Path, quotes_db: Path, lots: dict[str, int]) -> Report:
+def run(trades_db: Path, quotes_db: Path, lots: dict[str, int], gaps=()) -> Report:
+    """`gaps`: days the bot was off too long. Their money still counts, the day does not."""
     con = _connect(trades_db)
     rows = [dict(r) for r in con.execute("SELECT * FROM trades ORDER BY id")]
     con.close()
@@ -149,11 +150,11 @@ def run(trades_db: Path, quotes_db: Path, lots: dict[str, int]) -> Report:
     finally:
         if qcon:
             qcon.close()
-    report.checks = _checks(report)
+    report.checks = _checks(report, gaps)
     return report
 
 
-def _checks(r: Report) -> list[tuple[str, bool | None, str]]:
+def _checks(r: Report, gaps=()) -> list[tuple[str, bool | None, str]]:
     if not r.trades:
         return [("There are trades to check", False, "No index option trades are saved yet")]
     r = Report([t for t in r.trades if t.day >= CLEAN_FROM])     # older results had bugs in them
@@ -163,6 +164,7 @@ def _checks(r: Report) -> list[tuple[str, bool | None, str]]:
     bad = sum(not t.lots_ok for t in r.trades)
     real, best = r.total("real"), max(days.values())
     quoted = sum(t.quoted for t in r.trades)
+    full = [d for d in days if d not in gaps]
     rs = lambda v: f"{'-' if v < 0 else ''}₹{abs(v):,.0f}"
     return [
         ("The exchange would accept every order", bad == 0,
@@ -170,7 +172,8 @@ def _checks(r: Report) -> list[tuple[str, bool | None, str]]:
         ("It makes money after every cost", real > 0, f"{rs(real)} after charges and spreads"),
         ("It doesn't depend on one good day", real - max(best, 0) > 0,
          f"Without the best day: {rs(real - max(best, 0))}"),
-        (f"At least {NEED_DAYS} trading days", len(days) >= NEED_DAYS, f"{len(days)} so far"),
+        (f"At least {NEED_DAYS} trading days", len(full) >= NEED_DAYS,
+         f"{len(full)} so far" + (f", {len(days) - len(full)} left out because the bot was off too long" if len(full) < len(days) else "")),
         ("Real quotes cover the trades", quoted / n >= 0.9,
          f"{quoted} of {n} trades have a quote within {QUOTE_WINDOW_MIN} minutes of the exit"),
         ("Orders come from your registered static IP", None,

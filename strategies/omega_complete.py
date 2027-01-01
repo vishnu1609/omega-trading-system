@@ -26,6 +26,7 @@ ASSUMPTION THAT COULD LOSE MONEY:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -36,7 +37,7 @@ from core.cost_engine import leg_charges
 from core.broker_base import BrokerBase
 from core.instrument_selector import InstrumentSelector
 from core.option_chain import OptionChainResolver, OptionContract
-from core.order_manager import OrderManager, Signal
+from core.order_manager import OrderManager, Signal, StopState
 from core.position_manager import Position, PositionManager
 from core.risk_engine import RiskEngine
 from core.signal_generator import YAHOO_SYMBOLS
@@ -204,6 +205,8 @@ STOCK_OPTION_DYNAMIC_SLTP_LEVELS = {
 }
 
 SL_GRACE_SECONDS = 480
+STOP_CHECK_SEC, STOP_RETRY_SEC = 5, 60
+SAFETY_STOP_PCT = 50.0      # the exchange's stop while ours is delayed: only for a dead bot or a crash
 MIN_OPTION_ATR_PCT = 5.0
 MIN_EQUITY_ATR_PCT = 1.5
 BREAKEVEN_PROFIT_PCT = 5.0  # aligned with 0.5R deadband — chandelier handles the rest
@@ -256,6 +259,10 @@ class OmegaStrategy:
         self._signal_context: dict[str, dict] = {}
         self._underlying_cache: dict[str, tuple[float, float]] = {}
         self._consecutive_losses: int = 0
+        self._exit_lock = threading.RLock()
+        self._stop_check: dict[str, float] = {}
+        self._stop_retry: dict[str, float] = {}
+        self._stop_told: dict[str, float] = {}
         self._consecutive_wins: int = 0
         self._last_loss_time: float = 0.0
         self._symbol_loss_cooldown: dict[str, float] = {}  # underlying → timestamp of last loss
@@ -1246,16 +1253,7 @@ class OmegaStrategy:
 
         self._signal_context[trade_symbol] = self._entry_context(payload)
 
-        sl_resp = self.om.place_sl_limit(
-            security_id=security_id,
-            exchange_segment=exchange_seg,
-            direction=direction,
-            quantity=quantity,
-            trigger_price=sl_price,
-            buffer_pct=2.0,
-        )
-        if sl_resp and sl_resp.order_id:
-            position.sl_order_id = sl_resp.order_id
+        self._sync_stop(position, fill_price, 0)
 
         if self.guardrails:
             est_margin = fill_price * quantity
@@ -2167,24 +2165,8 @@ class OmegaStrategy:
 
             self.pm.update_trail_sl(pos.security_id, new_trail)
 
-            if pos.trail_sl != old_trail and pos.sl_order_id:
-                try:
-                    self.broker.cancel_order(pos.sl_order_id)
-                    sl_resp = self.om.place_sl_limit(
-                        security_id=pos.security_id,
-                        exchange_segment=pos.exchange_segment,
-                        direction=pos.direction,
-                        quantity=pos.quantity,
-                        trigger_price=pos.trail_sl,
-                        buffer_pct=2.0,
-                    )
-                    if sl_resp and sl_resp.order_id:
-                        pos.sl_order_id = sl_resp.order_id
-                    log.info("Broker SL synced: %s %.2f → %.2f (order=%s)",
-                             pos.symbol, old_trail, pos.trail_sl,
-                             sl_resp.order_id if sl_resp else "FAILED")
-                except Exception as e:
-                    log.error("Broker SL sync failed for %s: %s", pos.symbol, e)
+            if not self._sync_stop(pos, ltp, hold_seconds):
+                continue
 
             if trail_eval["detail"]:
                 log.info("Trail: %s %s hold=%.0fs pATR=%.2f profit=%.1f%% R=%.2f %s | %s",
@@ -2207,8 +2189,8 @@ class OmegaStrategy:
                     log.info("TRANCHE 1: %s %s profit=%.1f%% ≥ %.0f%% — exit %d of %d @ %.2f",
                              pos.direction, pos.symbol, profit_pct, tranche_1_pct,
                              exit_qty, pos.quantity, ltp)
-                    self._partial_exit(pos, exit_qty, ltp)
-                    pos.tranche_exits = 1
+                    if self._partial_exit(pos, exit_qty, ltp):
+                        pos.tranche_exits = 1
 
             elif pos.tranche_exits == 1 and profit_pct >= tranche_2_pct:
                 exit_qty = max(lot_size, (pos.quantity // 2) // lot_size * lot_size)
@@ -2216,8 +2198,11 @@ class OmegaStrategy:
                     log.info("TRANCHE 2: %s %s profit=%.1f%% ≥ %.0f%% — exit %d of %d @ %.2f",
                              pos.direction, pos.symbol, profit_pct, tranche_2_pct,
                              exit_qty, pos.quantity, ltp)
-                    self._partial_exit(pos, exit_qty, ltp)
-                    pos.tranche_exits = 2
+                    if self._partial_exit(pos, exit_qty, ltp):
+                        pos.tranche_exits = 2
+
+            if self.pm.get_position(pos.security_id) is not pos:
+                continue                         # the exchange's stop had sold it all
 
             # --- 3. TIME-DECAY TARGETS: disabled — let trades reach full TP ---
             effective_tp = pos.tp_price
@@ -2348,21 +2333,6 @@ class OmegaStrategy:
                         log.info("LEVEL UP: %s %s L%d→L%d profit=%.1f%% | SL=%.2f (%.1f%%) TP=%.2f (%.1f%%)",
                                  pos.direction, pos.symbol, start_level, pos.dynamic_level,
                                  profit_pct, pos.trail_sl, sl_pct_actual, pos.tp_price, tp_pct_actual)
-                    if pos.sl_order_id:
-                        try:
-                            self.broker.cancel_order(pos.sl_order_id)
-                            sl_resp = self.om.place_sl_limit(
-                                security_id=pos.security_id,
-                                exchange_segment=pos.exchange_segment,
-                                direction=pos.direction,
-                                quantity=pos.quantity,
-                                trigger_price=pos.trail_sl,
-                                buffer_pct=2.0,
-                            )
-                            if sl_resp and sl_resp.order_id:
-                                pos.sl_order_id = sl_resp.order_id
-                        except Exception as e:
-                            log.error("Level-up SL order sync failed: %s", e)
                     self._tell_still_open(pos, ltp, f"moved up to level {pos.dynamic_level}")
                     try:
                         db = OmegaDB.get()
@@ -2449,7 +2419,72 @@ class OmegaStrategy:
         fill = getattr(resp, "fill_price", 0)
         return fill if isinstance(fill, (int, float)) and fill > 0 else ltp
 
-    def _partial_exit(self, pos, exit_qty: int, price: float) -> None:
+    # ── the stop order resting at the exchange ─────────────────────────
+    # It and the bot can both sell the same trade. So: one stop at most, at the level the bot itself
+    # acts on, and never a sale by the bot before that stop is known to be gone.
+    def _sync_stop(self, pos: Position, ltp: float, hold_seconds: float) -> bool:
+        """Keep the exchange's stop where the bot would sell. False if that stop has sold the trade."""
+        if pos.is_spread or not pos.is_long or pos.asset_type not in ("options", "stock_options"):
+            return True
+        now = time.time()
+        if pos.sl_order_id and (ltp <= pos.stop_level or now >= self._stop_check.get(pos.security_id, 0)):
+            self._stop_check[pos.security_id] = now + STOP_CHECK_SEC
+            state = self.om.stop_state(pos.sl_order_id)
+            if state and state.sold:
+                return not self._exit_position(pos, ltp, "TRAIL_SL")
+            if state and state.gone:             # refused, expired, or lost in a restart
+                pos.sl_order_id, pos.stop_level = "", 0.0
+        delayed = hold_seconds < SL_GRACE_SECONDS
+        level = round(pos.entry_price * (1 - SAFETY_STOP_PCT / 100), 2) if delayed else pos.trail_sl
+        if level <= 0 or ltp <= level or (pos.sl_order_id and level == pos.stop_level):
+            return True                          # at or below the level, the bot's own check sells
+        if now < self._stop_retry.get(pos.security_id, 0):
+            return True
+        if pos.sl_order_id:
+            state = self.om.end_stop(pos.sl_order_id)
+            if state is None:
+                self._stop_retry[pos.security_id] = now + STOP_RETRY_SEC
+                return True
+            if state.sold:
+                return not self._exit_position(pos, ltp, "TRAIL_SL")
+            pos.sl_order_id, pos.stop_level = "", 0.0
+        resp = self.om.place_sl_limit(
+            security_id=pos.security_id, exchange_segment=pos.exchange_segment, direction=pos.direction,
+            quantity=pos.quantity, trigger_price=level, buffer_pct=10.0 if delayed else 2.0)
+        if resp and resp.order_id and resp.status != "REJECTED":
+            pos.sl_order_id, pos.stop_level = resp.order_id, level
+        else:
+            self._stop_retry[pos.security_id] = now + STOP_RETRY_SEC
+            log.error("No stop at the exchange for %s, trying again in %ds", pos.symbol, STOP_RETRY_SEC)
+        return True
+
+    def _clear_stop(self, pos: Position):
+        """Before the bot sells: what the exchange's stop already sold, or None if that is not known yet."""
+        if not pos.sl_order_id:
+            return StopState()
+        state = self.om.end_stop(pos.sl_order_id)
+        if state is None:
+            log.error("NOT SOLD YET: %s, the exchange has not confirmed that its stop order is cancelled", pos.symbol)
+            if time.time() >= self._stop_told.get(pos.security_id, 0):
+                self._stop_told[pos.security_id] = time.time() + 600
+                self.tg.send(f"NOT SOLD YET: {pos.symbol}\nThe exchange has not confirmed that its stop order is "
+                             "cancelled. The bot keeps trying. Please check the order in the Dhan app.")
+        return state
+
+    def _partial_exit(self, pos, exit_qty: int, price: float) -> bool:
+        with self._exit_lock:
+            return self._sell_part(pos, exit_qty, price)
+
+    def _sell_part(self, pos, exit_qty: int, price: float) -> bool:
+        if self.pm.get_position(pos.security_id) is not pos:
+            return False
+        stop = self._clear_stop(pos)
+        if stop is None:
+            return False
+        if stop.sold:
+            self._exit_position(pos, price, "TRAIL_SL")
+            return False
+        pos.sl_order_id, pos.stop_level = "", 0.0     # the next round places one for what is left
         exit_tag = f"{pos.strategy}_{pos.symbol}_{int(time.time())}_partial"
         exit_signal = Signal(
             strategy=pos.strategy,
@@ -2499,6 +2534,7 @@ class OmegaStrategy:
 
         log.info("PARTIAL EXIT done: %s pnl=₹%.2f, remaining qty=%d",
                  pos.symbol, pnl, pos.quantity)
+        return True
 
     def _is_sl_skipped(self, pos, ltp: float) -> bool:
         active_sl = pos.trail_sl if pos.trail_sl > 0 else pos.sl_price
@@ -2518,15 +2554,10 @@ class OmegaStrategy:
             ltp = self.broker.get_ltp(pos.security_id, pos.exchange_segment)
         if ltp <= 0:
             ltp = pos.current_price if pos.current_price > 0 else pos.entry_price
-        if pos.sl_order_id:
-            try:
-                self.broker.cancel_order(pos.sl_order_id)
-            except Exception as e:
-                log.warning("SL order cancel failed for %s: %s", pos.symbol, e)
         if pos.is_spread:
             self._exit_spread(pos, ltp, reason)
-        else:
-            self._exit_position(pos, ltp, reason)
+        elif not self._exit_position(pos, ltp, reason):
+            raise RuntimeError("not sold: the exchange has not confirmed that its stop order is cancelled")
         return ltp
 
     def square_off_all(self) -> None:
@@ -2548,7 +2579,18 @@ class OmegaStrategy:
         self.tg.send(f"STILL OPEN: {pos.symbol} {what}\nProfit so far: Rs.{gain:+,.2f} before charges"
                      f"\nEntry {pos.entry_price:.2f}, now {ltp:.2f}, stop now {pos.trail_sl:.2f}")
 
-    def _exit_position(self, pos: Position, price: float, reason: str) -> None:
+    def _exit_position(self, pos: Position, price: float, reason: str) -> bool:
+        """Sell and book the trade. False if it is still open."""
+        with self._exit_lock:             # the dashboard's close button runs beside the main loop
+            return self._sell_all(pos, price, reason)
+
+    def _sell_all(self, pos: Position, price: float, reason: str) -> bool:
+        if self.pm.get_position(pos.security_id) is not pos:
+            return True                   # already sold
+        stop = self._clear_stop(pos)
+        if stop is None:
+            return False
+        left = max(pos.quantity - stop.sold, 0)
         _asset = getattr(pos, 'asset_type', 'options')
         if _asset == "equity" and getattr(self, 'equity_broker', None):
             from core.broker_base import Order as BrokerOrder
@@ -2579,11 +2621,16 @@ class OmegaStrategy:
                 security_id=pos.security_id,
                 exchange_segment=pos.exchange_segment,
                 side="EXIT",
-                quantity=pos.quantity,
+                quantity=left,
                 price=0,
                 tag=exit_tag,
             )
-            price = self._place_exit_at(exit_signal, pos.direction, price)
+            if left:
+                price = self._place_exit_at(exit_signal, pos.direction, price)
+            if stop.sold:
+                log.warning("STOP FILLED: the exchange sold %d of %d %s at %.2f",
+                            stop.sold, pos.quantity, pos.symbol, stop.price)
+                price = round((stop.price * (pos.quantity - left) + price * left) / pos.quantity, 2)
         trade = self.pm.close_position(pos.security_id, price, reason)
         if trade:
             if self.second_lot:
@@ -2670,6 +2717,7 @@ class OmegaStrategy:
                 duration=duration,
             )
             self._record_to_memory(pos, trade, reason)
+        return True
 
     def _record_to_memory(self, pos: Position, trade, reason: str) -> None:
         if not self.memory:

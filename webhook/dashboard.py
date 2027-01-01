@@ -238,7 +238,10 @@ async def api_state():
 
 def _close(pos, reason: str) -> dict:
     strategy, pm = _bot["strategy"], _bot["pm"]
-    fill = strategy.close_manually(pos, reason)
+    try:
+        fill = strategy.close_manually(pos, reason)
+    except RuntimeError as e:
+        return {"symbol": pos.symbol, "ok": False, "error": str(e).capitalize()}
     trade = next((t for t in reversed(pm.closed_trades)
                   if t.symbol == pos.symbol and t.entry_time == pos.entry_time), None)
     return {"symbol": pos.symbol, "fill_price": fill, "pnl": trade.pnl if trade else 0}
@@ -264,8 +267,11 @@ async def close_all(request: Request):
     _check_csrf(request)
     if not _bot.get("pm") or not _bot.get("strategy"):
         return {"ok": False, "error": "Bot not connected"}
-    return {"ok": True, "closed": [
-        _close(pos, "MANUAL_SQUARE_OFF") for pos in _bot["pm"].open_positions]}
+    results = [_close(pos, "MANUAL_SQUARE_OFF") for pos in _bot["pm"].open_positions]
+    failed = [r for r in results if r.get("ok") is False]
+    if failed:
+        return {"ok": False, "error": "; ".join(f"{r['symbol']}: {r['error']}" for r in failed)}
+    return {"ok": True, "closed": results}
 
 
 @router.post("/api/modify_sl")
@@ -294,11 +300,7 @@ async def modify_sl(request: Request):
     pos.sl_price = new_sl
     pos.trail_sl = new_sl
 
-    if pos.sl_order_id:
-        try:
-            broker.modify_order(pos.sl_order_id, trigger_price=new_sl, price=new_sl)
-        except Exception:
-            pass
+    # the main loop moves the exchange's own stop order on its next round
 
     log.info("MANUAL SL from dashboard: %s SL %.2f → %.2f", pos.symbol, old_sl, new_sl)
     return {"ok": True, "symbol": pos.symbol, "old_sl": old_sl, "new_sl": new_sl}
@@ -481,7 +483,7 @@ def api_second_lot():
     exp = cfg.get("second_lot", {})
     args = dict(stop_pct=exp.get("stop_pct", 50), hold_until=cfg["session"]["square_off_time"],
                 max_daily_loss=cfg["risk"]["max_daily_loss"])
-    live = running or SecondLot(**args, count_from=exp.get("count_from", ""))
+    live = running or SecondLot(**args, count_from=exp.get("count_from", ""), gap_days=freeze_watch.gap_days)
     return {**live.summary(), "running": bool(running), "enabled": bool(exp.get("enabled")),
             "replay": SecondLot(**args, source="replay").summary()}
 
@@ -490,7 +492,7 @@ def api_second_lot():
 def api_experience():
     """What the bot remembers, its notes on live trades and its latest homework. Read only."""
     from core import breakout, experience
-    return {**experience.summary(), "breakout": breakout.summary()}
+    return {**experience.summary(), "breakout": breakout.summary(skip=freeze_watch.gap_days())}
 
 
 @router.get("/api/forecast")

@@ -520,6 +520,7 @@ const VIEWS = {
         ['And', 'Still ahead after removing its best day'],
         ['Costs', 'Brokerage, taxes and slippage come off both sides'],
         ['Not counted', `${plural(d.void, 'pair')} so far: stuck prices, or the bot was off at the exit`],
+        ['Days left out', d.left_out.length ? `${d.left_out.map(x => `${longDay(x.day)} (${x.minutes} min)`).join(', ')}. The bot was off for more than 15 minutes of market time.` : 'None. A day counts only if the bot misses 15 minutes or less of it.'],
         ['Changing the stop', 'Starts the count again from day one']])}</div></section>`;
   },
 

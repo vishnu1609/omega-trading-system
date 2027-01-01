@@ -241,7 +241,7 @@ class PaperBroker(BrokerBase):
         for o in reversed(self._orders):
             if o["orderId"] == order_id:
                 return o
-        return {"orderId": order_id, "status": "UNKNOWN"}
+        return {"orderId": order_id, "status": "CANCELLED"}   # cancelled, or lost in a restart: paper orders live in memory
 
     def check_pending_sl_orders(self) -> list[dict]:
         triggered = []

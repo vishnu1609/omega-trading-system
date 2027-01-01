@@ -44,6 +44,7 @@ class Position:
     tp_price: float = 0.0
     entry_order_id: str = ""
     sl_order_id: str = ""
+    stop_level: float = 0.0     # where that order sits; not always trail_sl, see _sync_stop
     peak_price: float = 0.0
     entry_time: datetime = field(default_factory=lambda: datetime.now(_IST))
     strategy: str = ""
@@ -312,7 +313,7 @@ class PositionManager:
                         "entry_price": p.entry_price, "current_price": p.current_price,
                         "sl_price": p.sl_price, "trail_sl": p.trail_sl,
                         "tp_price": p.tp_price, "entry_order_id": p.entry_order_id,
-                        "sl_order_id": p.sl_order_id, "peak_price": p.peak_price,
+                        "sl_order_id": p.sl_order_id, "stop_level": p.stop_level, "peak_price": p.peak_price,
                         "strategy": p.strategy, "atr_value": p.atr_value,
                         "entry_time": p.entry_time.isoformat(),
                         "confidence": p.confidence,
@@ -375,6 +376,7 @@ class PositionManager:
                     tp_price=data.get("tp_price", 0),
                     entry_order_id=data.get("entry_order_id", ""),
                     sl_order_id=data.get("sl_order_id", ""),
+                    stop_level=data.get("stop_level", 0.0),
                     peak_price=data.get("peak_price", 0),
                     strategy=data.get("strategy", ""),
                     atr_value=data.get("atr_value", 0.0),

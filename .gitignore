@@ -42,3 +42,4 @@ reports/reality_check.html
 
 # May hold a Dhan token, written by core/token_keeper.py
 .dhan_renewal*
+data/last_alive

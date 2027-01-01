@@ -49,7 +49,7 @@ if _platform.system() == "Darwin":
     from utils.imessage_alert import IMessageAlert as _AlertClass
 else:
     from utils.telegram_alert import TelegramAlert as _AlertClass
-from core.freeze_watch import FreezeWatch
+from core.freeze_watch import FreezeWatch, gap_days
 from core.price_check import DailyPriceCheck
 from utils.market_calendar import MarketCalendar
 from webhook.tv_receiver import app, signal_queue
@@ -114,8 +114,8 @@ def main() -> None:
     mode = "live" if args.live else settings.get("strategy", {}).get("mode", "paper")
 
     if mode == "live":
-        # Orders are booked as filled before Dhan confirms them, the quantity can be cut after
-        # the order is sent, and a resting stop order is not cancelled when the bot sells.
+        # Orders are booked as filled before Dhan confirms them, and a sale that fails is
+        # booked as sold. Neither has been tried with real orders.
         sys.exit("Live trading is locked: real order fills are not handled safely yet. Use paper mode.")
         print("\n" + "=" * 50)
         print("  WARNING: LIVE TRADING MODE")
@@ -326,7 +326,7 @@ def main() -> None:
                 lots={k.upper(): option_chain.resolve_lot_size(k, fallback=v["lot_size"])
                       for k, v in instruments.items() if v.get("lot_size")},
                 max_daily_loss=risk_cfg.get("max_daily_loss", 0), notify=tg.send,
-                count_from=second_cfg.get("count_from", ""), lot_of=strategy._get_lot_size)
+                count_from=second_cfg.get("count_from", ""), lot_of=strategy._get_lot_size, gap_days=gap_days)
             log.info("Second lot experiment on: %s (records only, sends no orders)",
                      strategy.second_lot.rule)
         except Exception as e:
@@ -533,7 +533,7 @@ def main() -> None:
 
     freeze_watch = FreezeWatch(
         sig_gen.calendar.is_trading_day if sig_gen else lambda d: d.weekday() < 5,
-        tg.send, Path(__file__).parent / "data" / "freezes.json")
+        tg.send, Path(__file__).parent / "data" / "freezes.json", Path(__file__).parent / "data" / "last_alive")
 
     forecast = None
     if settings.get("forecast", {}).get("enabled"):
@@ -738,6 +738,8 @@ def main() -> None:
                     log.info("\n%s", report)
                     log.info("Dashboard still running on port %d",
                              webhook_cfg.get("port", 8000))
+                elif pm.open_count:
+                    strategy.square_off_all()       # one that could not be sold the first time
                 shutdown_event.wait(timeout=5)
                 continue
 
@@ -754,6 +756,8 @@ def main() -> None:
                     log.info("\n%s", report)
                     log.info("Dashboard still running on port %d",
                              webhook_cfg.get("port", 8000))
+                elif pm.open_count:
+                    strategy.square_off_all()       # one that could not be sold the first time
                 shutdown_event.wait(timeout=5)
                 continue
 

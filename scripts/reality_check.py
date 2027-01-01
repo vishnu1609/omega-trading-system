@@ -11,6 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from core.freeze_watch import gap_days  # noqa: E402
 from core.reality_check import Report, run  # noqa: E402
 
 OUT = ROOT / "reports" / "reality_check.html"
@@ -57,7 +58,7 @@ def main() -> None:
     cfg = yaml.safe_load((ROOT / "config" / "instruments.yaml").read_text())
     cfg = cfg.get("instruments", cfg)
     lots = {k: cfg[k]["lot_size"] for k in ("NIFTY", "BANKNIFTY", "SENSEX")}
-    r = run(ROOT / "data" / "omega.db", ROOT / "data" / "chain_history.db", lots)
+    r = run(ROOT / "data" / "omega.db", ROOT / "data" / "chain_history.db", lots, gap_days())
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(page(r))
     print("READY" if r.ready else "NOT READY", "for real money")

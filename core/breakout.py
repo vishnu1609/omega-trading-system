@@ -33,8 +33,9 @@ def load(path: Path = RESULTS) -> dict:
         return {}
 
 
-def summary(path: Path = RESULTS) -> dict:
-    saved = load(path)
+def summary(path: Path = RESULTS, skip=()) -> dict:
+    """`skip`: days the bot was off too long to have seen the first breakout."""
+    saved = {d: t for d, t in load(path).items() if d not in skip}
     nets = [saved[d]["net"] for d in sorted(saved) if saved[d].get("net") is not None]
     return {"trades": [{"day": d, **saved[d]} for d in sorted(saved, reverse=True)[:60]], "total": round(sum(nets), 2),
             "won": sum(n > 0 for n in nets), "verdict": verdict(nets)}

@@ -82,6 +82,14 @@ class ManagedOrder:
     raw: dict = field(default_factory=dict)
 
 
+@dataclass
+class StopState:
+    """A stop order at the exchange: how much it has sold, at what price, and whether it is finished."""
+    sold: int = 0
+    price: float = 0.0
+    gone: bool = True
+
+
 class OrderManager:
     def __init__(self, broker: BrokerBase, slippage_pct: float = 0.5,
                  telegram=None):
@@ -225,6 +233,38 @@ class OrderManager:
         log.info("SL-LIMIT order: %s %s trigger=%.2f limit=%.2f (buffer=%.1f%%)",
                  txn_type, security_id, trigger_price, limit_price, buffer_pct)
         return self._place_with_retry(order)
+
+    def stop_state(self, order_id: str) -> StopState | None:
+        """What became of a stop order, or None if the broker gave no clear answer."""
+        try:
+            raw = self.broker.get_order_status(order_id)
+        except BrokerError as exc:
+            log.warning("Stop order %s: no answer (%s)", order_id, exc)
+            return None
+        raw = raw[0] if isinstance(raw, list) and raw else raw
+        if not isinstance(raw, dict):
+            return None
+        status = str(raw.get("orderStatus") or raw.get("status") or "").upper()
+        traded = status == "TRADED"
+        sold = int(raw.get("filledQty") or (raw.get("quantity") if traded else 0) or 0)
+        price = float(raw.get("averageTradedPrice") or raw.get("fillPrice") or 0)
+        if (sold and price <= 0) or (traded and not sold) or not status:
+            return None                       # sold, but the price or size is not there yet
+        return StopState(sold, price, traded or status in ("CANCELLED", "REJECTED", "EXPIRED"))
+
+    def end_stop(self, order_id: str, tries: int = 4) -> StopState | None:
+        """Cancel a stop order and wait until the broker says it is finished. None if it will not say."""
+        for attempt in range(tries):
+            try:
+                self.broker.cancel_order(order_id)
+            except BrokerError as exc:        # also how a broker answers when it has just been filled
+                log.warning("Stop order %s: cancel refused (%s)", order_id, exc)
+            state = self.stop_state(order_id)
+            if state and state.gone:
+                return state
+            if attempt < tries - 1:
+                time.sleep(0.5)
+        return None
 
     def cancel_all_open(self) -> int:
         cancelled = 0
