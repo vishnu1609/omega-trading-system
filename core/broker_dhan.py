@@ -232,12 +232,19 @@ class DhanBroker(BrokerBase):
 
     def minute_ranges(self, security_id: str, exchange_segment: str, day: str) -> dict[str, tuple[float, float]]:
         """{"HH:MM": (high, low)} for one option on one day."""
+        return {m: (h, lo) for m, (_, h, lo) in self._option_minutes(security_id, exchange_segment, day).items()}
+
+    def minute_opens(self, security_id: str, exchange_segment: str, day: str) -> dict[str, float]:
+        """{"HH:MM": opening price} for one option on one day."""
+        return {m: o for m, (o, _, _) in self._option_minutes(security_id, exchange_segment, day).items()}
+
+    def _option_minutes(self, security_id: str, exchange_segment: str, day: str) -> dict[str, tuple]:
         data = self._request("POST", "/charts/intraday", {
             "securityId": security_id, "exchangeSegment": exchange_segment, "instrument": "OPTIDX",
             "interval": "1", "fromDate": day,
             "toDate": (date.fromisoformat(day) + timedelta(days=1)).isoformat()})
-        return {datetime.fromtimestamp(t, IST).strftime("%H:%M"): (h, lo)
-                for t, h, lo in zip(data["timestamp"], data["high"], data["low"])}
+        return {datetime.fromtimestamp(t, IST).strftime("%H:%M"): (o, h, lo)
+                for t, o, h, lo in zip(data["timestamp"], data["open"], data["high"], data["low"])}
 
     def index_bars(self, security_id: str, from_day: str, to_day: str) -> dict[tuple[str, str], tuple]:
         """{("YYYY-MM-DD", "HH:MM"): (open, high, low, close)} for an index; `to_day` is not included."""

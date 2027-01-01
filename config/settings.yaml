@@ -53,6 +53,9 @@ forecast:                       # morning up/down odds from news and world marke
 experience:                     # looks up similar past trades, does homework after the close; never used for trading
   enabled: true
 
+breakout_trial:                 # notes what NIFTY's first breakout after 10:15 would have made; sends no orders
+  enabled: true
+
 telegram:
   enabled: true
   bot_token: "${TELEGRAM_BOT_TOKEN}"

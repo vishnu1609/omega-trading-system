@@ -489,8 +489,8 @@ def api_second_lot():
 @router.get("/api/experience")
 def api_experience():
     """What the bot remembers, its notes on live trades and its latest homework. Read only."""
-    from core import experience
-    return experience.summary()
+    from core import breakout, experience
+    return {**experience.summary(), "breakout": breakout.summary()}
 
 
 @router.get("/api/forecast")

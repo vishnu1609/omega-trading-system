@@ -466,6 +466,9 @@ class OmegaStrategy:
             iv=payload.get("iv", 0),
         )
 
+        if self.breakout:
+            self.breakout.note(payload)
+
         underlying_close = payload.get("close", 0)
 
         if side == "EXIT":
@@ -1138,6 +1141,26 @@ class OmegaStrategy:
             return
         entry_price = signal.price = contract.ltp
 
+        india_vix = payload.get("india_vix", 0)
+        if india_vix > 0 and india_vix < 12 and direction == "SHORT":
+            quantity = max(lot_size, (quantity * 7 // 10) // lot_size * lot_size)
+            signal.quantity = quantity
+            log.info("LOW VIX SIZING: VIX=%.1f < 12, SELL qty reduced to %d (low premium)", india_vix, quantity)
+
+        if "CE" in side and self.mode != "paper":
+            quantity = max(lot_size, (quantity * 8 // 10) // lot_size * lot_size)
+            signal.quantity = quantity
+            log.info("CE SIZE REDUCTION: CE qty reduced to %d (CE historically net negative)", quantity)
+
+        # --- Max risk cap per trade: must be settled before the order goes out ---
+        risk_per_unit = abs(entry_price - self._first_stop(entry_price, payload, direction, inst_name)[0])
+        if risk_per_unit * quantity > MAX_RISK_PER_TRADE:
+            max_qty = max(lot_size, int(MAX_RISK_PER_TRADE / risk_per_unit) // lot_size * lot_size)
+            if max_qty < quantity:
+                log.info("RISK CAP: ₹%.0f risk (₹%.2f/unit × %d) exceeds ₹%.0f — qty %d → %d",
+                         risk_per_unit * quantity, risk_per_unit, quantity, MAX_RISK_PER_TRADE, quantity, max_qty)
+                quantity = signal.quantity = max_qty
+
         resp = self.om.place_entry(signal, self.re, instrument=inst_name)
         if not resp:
             return
@@ -1150,83 +1173,7 @@ class OmegaStrategy:
             fill_price = underlying_close if underlying_close > 0 else entry_price
         atr_value = payload.get("atr", 0)
         confidence = payload.get("confidence", "LOW")
-
-        level_table = SHORT_DYNAMIC_SLTP_LEVELS if direction == "SHORT" else DYNAMIC_SLTP_LEVELS
-        levels = level_table.get(confidence, level_table["LOW"])
-        sl_pct = levels[0]["sl_pct"]
-        tp_pct = levels[0]["tp_pct"]
-
-        # SL tightening on loss streaks (sizing already handled by 3-factor model above)
-        if self._consecutive_losses >= 3:
-            sl_pct = max(sl_pct - 2.0, 3.0)
-            log.info("LOSS SL TIGHTEN: %d losses — SL tightened to %.1f%%",
-                     self._consecutive_losses, sl_pct)
-        elif self._consecutive_losses >= 2:
-            sl_pct = max(sl_pct - 1.0, 3.0)
-            log.info("LOSS SL TIGHTEN: %d losses — SL tightened to %.1f%%",
-                     self._consecutive_losses, sl_pct)
-
-        india_vix = payload.get("india_vix", 0)
-        if india_vix > 0 and india_vix < 12 and direction == "SHORT":
-            quantity = max(lot_size, (quantity * 7 // 10) // lot_size * lot_size)
-            signal.quantity = quantity
-            log.info("LOW VIX SIZING: VIX=%.1f < 12, SELL qty reduced to %d (low premium)", india_vix, quantity)
-
-        if "CE" in side and self.mode != "paper":
-            quantity = max(lot_size, (quantity * 8 // 10) // lot_size * lot_size)
-            signal.quantity = quantity
-            log.info("CE SIZE REDUCTION: CE qty reduced to %d (CE historically net negative)", quantity)
-
-        # --- VIX-adjusted SL widening ---
-        india_vix_for_sl = payload.get("india_vix", 0)
-        if india_vix_for_sl > 18:
-            vix_mult = min(1.4, 1.0 + (india_vix_for_sl - 18) * 0.02)
-            sl_pct = round(sl_pct * vix_mult, 1)
-            log.info("VIX SL WIDEN: VIX=%.1f > 18 → SL widened to %.1f%% (×%.2f)", india_vix_for_sl, sl_pct, vix_mult)
-
-        # --- ATR-based SL with floor ---
-        underlying_name = inst_name.upper().replace("_FUT", "")
-        atr_sl_floor = ATR_SL_FLOOR.get(underlying_name, 15.0)
-        use_atr_sl = False
-        if atr_value > 0 and fill_price > 0:
-            delta_est = 0.5
-            atr_sl_amount = max(atr_value * delta_est * ATR_SL_MULTIPLIER, atr_sl_floor)
-            atr_sl_pct_equiv = (atr_sl_amount / fill_price) * 100
-            if atr_sl_pct_equiv < sl_pct * 1.5:
-                use_atr_sl = True
-                log.info("ATR SL: %.1fx ATR → ₹%.2f (%.1f%%) floor=₹%.0f | pct fallback=%.1f%%",
-                         ATR_SL_MULTIPLIER, atr_sl_amount, atr_sl_pct_equiv, atr_sl_floor, sl_pct)
-
-        if use_atr_sl:
-            if direction == "LONG":
-                sl_price = round(fill_price - atr_sl_amount, 2)
-                tp_price = round(fill_price * (1 + tp_pct / 100), 2)
-            else:
-                sl_price = round(fill_price + atr_sl_amount, 2)
-                tp_price = round(fill_price * (1 - tp_pct / 100), 2)
-            log.info("ATR-based SL/TP: %s → SL=%.2f (₹%.2f from entry) TP=%.2f (+%s%%)",
-                     confidence, sl_price, atr_sl_amount, tp_price, tp_pct)
-        else:
-            if direction == "LONG":
-                sl_price = round(fill_price * (1 - sl_pct / 100), 2)
-                tp_price = round(fill_price * (1 + tp_pct / 100), 2)
-            else:
-                sl_price = round(fill_price * (1 + sl_pct / 100), 2)
-                tp_price = round(fill_price * (1 - tp_pct / 100), 2)
-            log.info("Pct-based SL/TP: %s → SL=%.2f (-%s%%) TP=%.2f (+%s%%)",
-                     confidence, sl_price, sl_pct, tp_price, tp_pct)
-
-        # --- Max risk cap ₹1,500 per trade ---
-        risk_per_unit = abs(fill_price - sl_price)
-        trade_risk = risk_per_unit * quantity
-        if trade_risk > MAX_RISK_PER_TRADE and risk_per_unit > 0:
-            max_qty = int(MAX_RISK_PER_TRADE / risk_per_unit)
-            max_qty = max(lot_size, (max_qty // lot_size) * lot_size)
-            if max_qty < quantity:
-                log.info("RISK CAP: ₹%.0f risk (₹%.2f/unit × %d) exceeds ₹%.0f — qty %d → %d",
-                         trade_risk, risk_per_unit, quantity, MAX_RISK_PER_TRADE, quantity, max_qty)
-                quantity = max_qty
-                signal.quantity = quantity
+        sl_price, tp_price = self._first_stop(fill_price, payload, direction, inst_name)
 
         option_atr = fill_price * MIN_OPTION_ATR_PCT / 100
         if atr_value > 0 and fill_price > 0:
@@ -1326,6 +1273,65 @@ class OmegaStrategy:
             oi=contract.oi if contract else 0,
             score=score,
         )
+
+    def _first_stop(self, fill_price: float, payload: dict, direction: str, inst_name: str) -> tuple[float, float]:
+        """First stop and target for a trade opened at `fill_price`."""
+        atr_value = payload.get("atr", 0)
+        confidence = payload.get("confidence", "LOW")
+        level_table = SHORT_DYNAMIC_SLTP_LEVELS if direction == "SHORT" else DYNAMIC_SLTP_LEVELS
+        levels = level_table.get(confidence, level_table["LOW"])
+        sl_pct = levels[0]["sl_pct"]
+        tp_pct = levels[0]["tp_pct"]
+
+        # SL tightening on loss streaks (sizing already handled by 3-factor model above)
+        if self._consecutive_losses >= 3:
+            sl_pct = max(sl_pct - 2.0, 3.0)
+            log.info("LOSS SL TIGHTEN: %d losses — SL tightened to %.1f%%",
+                     self._consecutive_losses, sl_pct)
+        elif self._consecutive_losses >= 2:
+            sl_pct = max(sl_pct - 1.0, 3.0)
+            log.info("LOSS SL TIGHTEN: %d losses — SL tightened to %.1f%%",
+                     self._consecutive_losses, sl_pct)
+
+        # --- VIX-adjusted SL widening ---
+        india_vix_for_sl = payload.get("india_vix", 0)
+        if india_vix_for_sl > 18:
+            vix_mult = min(1.4, 1.0 + (india_vix_for_sl - 18) * 0.02)
+            sl_pct = round(sl_pct * vix_mult, 1)
+            log.info("VIX SL WIDEN: VIX=%.1f > 18 → SL widened to %.1f%% (×%.2f)", india_vix_for_sl, sl_pct, vix_mult)
+
+        # --- ATR-based SL with floor ---
+        underlying_name = inst_name.upper().replace("_FUT", "")
+        atr_sl_floor = ATR_SL_FLOOR.get(underlying_name, 15.0)
+        use_atr_sl = False
+        if atr_value > 0 and fill_price > 0:
+            delta_est = 0.5
+            atr_sl_amount = max(atr_value * delta_est * ATR_SL_MULTIPLIER, atr_sl_floor)
+            atr_sl_pct_equiv = (atr_sl_amount / fill_price) * 100
+            if atr_sl_pct_equiv < sl_pct * 1.5:
+                use_atr_sl = True
+                log.info("ATR SL: %.1fx ATR → ₹%.2f (%.1f%%) floor=₹%.0f | pct fallback=%.1f%%",
+                         ATR_SL_MULTIPLIER, atr_sl_amount, atr_sl_pct_equiv, atr_sl_floor, sl_pct)
+
+        if use_atr_sl:
+            if direction == "LONG":
+                sl_price = round(fill_price - atr_sl_amount, 2)
+                tp_price = round(fill_price * (1 + tp_pct / 100), 2)
+            else:
+                sl_price = round(fill_price + atr_sl_amount, 2)
+                tp_price = round(fill_price * (1 - tp_pct / 100), 2)
+            log.info("ATR-based SL/TP: %s → SL=%.2f (₹%.2f from entry) TP=%.2f (+%s%%)",
+                     confidence, sl_price, atr_sl_amount, tp_price, tp_pct)
+        else:
+            if direction == "LONG":
+                sl_price = round(fill_price * (1 - sl_pct / 100), 2)
+                tp_price = round(fill_price * (1 + tp_pct / 100), 2)
+            else:
+                sl_price = round(fill_price * (1 + sl_pct / 100), 2)
+                tp_price = round(fill_price * (1 - tp_pct / 100), 2)
+            log.info("Pct-based SL/TP: %s → SL=%.2f (-%s%%) TP=%.2f (+%s%%)",
+                     confidence, sl_price, sl_pct, tp_price, tp_pct)
+        return sl_price, tp_price
 
     def _refresh_price(self, contract: OptionContract, payload: dict) -> bool:
         """Put the live price on the contract. False (trade skipped) when there is none.
@@ -2428,6 +2434,7 @@ class OmegaStrategy:
 
     allow_new_spreads = True   # set from settings; open spreads are managed either way
     experience = None          # memory of similar trades (core/experience.py); advice only
+    breakout = None            # trial without orders (core/breakout.py); records only
     second_lot = None          # paper experiment (core/second_lot.py); records only, never trades
 
     def _place_exit_at(self, exit_signal: Signal, direction: str, ltp: float) -> float:

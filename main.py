@@ -198,6 +198,11 @@ def main() -> None:
         allow_index_futures_live=category_cfg.get("allow_index_futures_live", False),
     )
 
+    try:
+        re.restore(OmegaDB.get().get_trades(limit=2000), datetime.now(IST))
+    except Exception as e:
+        log.warning("Weekly loss and trade count could not be restored: %s", e)
+
     instruments = instruments_cfg.get("instruments", {})
     _sg_watch = settings.get("signal_generator", {}).get("watch", [])
     _watch_set = {w.upper() for w in (args.watch or _sg_watch)}
@@ -547,6 +552,13 @@ def main() -> None:
         except Exception as e:
             log.warning("Experience is off: %s", e)
 
+    breakout = None
+    if settings.get("breakout_trial", {}).get("enabled"):
+        from core.breakout import BreakoutTrial
+        breakout = strategy.breakout = BreakoutTrial(
+            freeze_watch.is_trading_day, instrument_master.option_on,
+            lambda sid, day: dhan_data.minute_opens(sid, "NSE_FNO", day))
+
     log.info("Entering main loop — waiting for signals...")
     monitor_interval = 1
     margin_sync_interval = 180  # sync broker margin every 3 minutes
@@ -569,6 +581,8 @@ def main() -> None:
                 forecast.tick()
             if experience:
                 experience.tick()
+            if breakout:
+                breakout.tick()
             today = datetime.now(IST).date()
             if today != _last_trading_date:
                 log.info("New trading day detected: %s → %s", _last_trading_date, today)

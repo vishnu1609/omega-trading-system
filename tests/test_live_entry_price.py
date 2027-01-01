@@ -54,6 +54,20 @@ def test_buy_uses_the_live_price_not_the_saved_one(stale_chain):
     assert p.sl_price < p.entry_price < p.tp_price
 
 
+def test_the_order_is_for_the_same_size_as_the_recorded_trade(stale_chain, monkeypatch):
+    """The ₹1,500 risk limit used to shrink the trade after the bigger order had already gone out."""
+    import strategies.omega_complete as oc
+    monkeypatch.setattr(oc, "MAX_RISK_PER_TRADE", 1.0)
+    for sizer, answer in {"atr_position_size": 195, "dynamic_position_multiplier": 1.0, "vix_position_multiplier": 1.0}.items():
+        monkeypatch.setattr(stale_chain.s.re, sizer, lambda *a, _x=answer, **k: _x, raising=False)
+    monkeypatch.setattr(oc.datetime, "current", oc.datetime.current.replace(hour=11))   # before 10:30 it is always one lot
+    stale_chain.s.live_feed = Feed(20.0)
+    stale_chain.s.process_signal({**BUY, "confidence": "HIGH", "sl": 0})
+    p, = stale_chain.pm.open_positions
+    assert p.quantity == 65
+    assert stale_chain.broker._orders[0]["quantity"] == 65
+
+
 def test_order_uses_the_newest_price_if_it_moved_during_the_checks(stale_chain):
     stale_chain.s.live_feed = Feed(374.0, 390.0)
     stale_chain.s.process_signal(dict(BUY))

@@ -140,6 +140,15 @@ class InstrumentMaster:
         inst = self._options.get((exchange_segment.split("_")[0].upper(), str(security_id)))
         return inst.lot_size if inst else 0
 
+    def option_on(self, underlying: str, day: date, strike: float, option_type: str) -> tuple[str, int, date] | None:
+        """(security id, lot, expiry) of an index option in the nearest expiry on or after `day`."""
+        name = underlying.upper()
+        found = [i for i in self._options.values()
+                 if i.expiry_date and i.expiry_date >= day and i.option_type == option_type
+                 and abs(i.strike_price - strike) < 0.01 and i.trading_symbol.split("-")[0].upper() == name]
+        best = min(found, key=lambda i: i.expiry_date, default=None)
+        return (best.security_id, best.lot_size, best.expiry_date) if best else None
+
     def underlying_lot(self, underlying: str, expiry: str | date | None = None) -> int:
         """Lot size for an underlying's `expiry`, or its nearest one; 0 if unknown.
 

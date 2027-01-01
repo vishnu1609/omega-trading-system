@@ -140,6 +140,12 @@ class RiskEngine:
             log.critical(self.last_reason)
             return False
 
+        # Gate 2c: Trades per day
+        if self._daily_trade_count >= self.max_daily_trades:
+            self.last_reason = f"Daily trade limit reached ({self.max_daily_trades})"
+            log.warning(self.last_reason)
+            return False
+
         # Gate 3: Session check (per-instrument if available)
         sess_start, sess_end = self.get_session_times(instrument)
         if now.timetz() < sess_start:
@@ -340,6 +346,19 @@ class RiskEngine:
             return round(entry_price + reward, 2)
         return round(max(entry_price - reward, 0.05), 2)
 
+    def restore(self, trades: list[dict], now: datetime) -> None:
+        """After a restart, pick up this week's result and today's trade count from the trades table."""
+        today = now.date()
+        monday = today - timedelta(days=today.weekday())
+        earlier = [t for t in trades if monday <= datetime.fromisoformat(t["exit_time"]).date() < today]
+        entries = {(t["symbol"], t["entry_time"]) for t in trades
+                   if datetime.fromisoformat(t["entry_time"]).date() == today}
+        entries |= {(p.symbol, p.entry_time.isoformat()) for p in self.pm.open_positions if p.entry_time.date() == today}
+        self._weekly_pnl = sum(t["pnl"] for t in earlier)
+        self._week_start = now.strftime("%Y-W%W")
+        self._daily_trade_count = len(entries)
+        log.info("Limits restored: ₹%.2f earlier this week, %d trades today", self._weekly_pnl, self._daily_trade_count)
+
     def record_trade_taken(self) -> None:
         self._daily_trade_count += 1
 
@@ -370,6 +389,7 @@ class RiskEngine:
             "bot_killed": self._bot_killed,
             "max_daily_loss": self.max_daily_loss,
             "max_weekly_loss": self.max_weekly_loss,
+            "weekly_pnl": round(self._weekly_pnl + daily_pnl, 2),
             "max_concurrent": self.max_concurrent,
             "cooldown_after_losses": self.cooldown_after_losses,
             "cooldown_minutes": self.cooldown_minutes,
