@@ -210,6 +210,17 @@ def test_pure_luck_rarely_passes():
     assert runs.count("passed") / len(runs) <= 0.09
 
 
+def test_the_lot_comes_from_the_contract_bought(tmp_path):
+    """SENSEX is 20 up to 31 Dec 2026 and 25 after it, while the bot keeps running."""
+    lots = {("8321", "BSE_FNO"): 25}
+    book = SecondLot(None, Feed(), lots=LOTS, db_path=tmp_path / "s.db",
+                     lot_of=lambda _symbol, sid, seg: lots.get((sid, seg), 0))
+    for sid in ("8321", "8215"):        # the second is not in the contract file
+        book.bought(pos(symbol="SENSEX82100CE", security_id=sid, exchange_segment="BSE_FNO",
+                        underlying="SENSEX", quantity=25), T0)
+    assert {r["security_id"]: r["qty"] for r in book.summary()["pairs"]} == {"8321": 25, "8215": 20}
+
+
 # ── wired into the real strategy ───────────────────────────────────────
 @pytest.mark.parametrize("on", [False, True])
 def test_strategy_feeds_it_without_changing_the_trade(env, tmp_path, on):  # noqa: F811

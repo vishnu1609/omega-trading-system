@@ -321,7 +321,7 @@ def main() -> None:
                 lots={k.upper(): option_chain.resolve_lot_size(k, fallback=v["lot_size"])
                       for k, v in instruments.items() if v.get("lot_size")},
                 max_daily_loss=risk_cfg.get("max_daily_loss", 0), notify=tg.send,
-                count_from=second_cfg.get("count_from", ""))
+                count_from=second_cfg.get("count_from", ""), lot_of=strategy._get_lot_size)
             log.info("Second lot experiment on: %s (records only, sends no orders)",
                      strategy.second_lot.rule)
         except Exception as e:

@@ -69,6 +69,19 @@ def test_wrong_prices_are_reported_once_and_a_failed_check_is_retried(tmp_path):
     assert json.loads(path.read_text())[DAY]["problems"]
 
 
+def test_a_day_with_many_contracts_stays_under_dhans_rate_limit(monkeypatch):
+    """1 Jan 2027: six contracts asked for at once, and the sixth was refused every time."""
+    clock, asked = [0.0], []
+    monkeypatch.setattr("core.price_check.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    def fetch(sid, _segment):
+        asked.append(clock[0])
+        if sum(t > clock[0] - 1 for t in asked) > 5:
+            raise RuntimeError("DH-904: API rate limit exceeded")
+        return CANDLES
+    assert check_day([trade(security_id=str(i)) for i in range(12)], fetch)["checked"] == 12
+
+
 def test_check_waits_for_the_close(tmp_path):
     ran = threading.Event()
     check = DailyPriceCheck(lambda day: ran.set() or [], None, None, tmp_path / "p.json")

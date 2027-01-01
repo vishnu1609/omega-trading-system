@@ -110,7 +110,8 @@ class SecondLot:
     def __init__(self, broker=None, live_feed=None, *, stop_pct: float = 50.0,
                  hold_until: str = "15:10", lots: dict[str, int] | None = None,
                  max_daily_loss: float = 0, notify=None, count_from: str = "",
-                 db_path: str | Path | None = None, source: str = "paper"):
+                 db_path: str | Path | None = None, source: str = "paper",
+                 lot_of=None):
         if not 0 < stop_pct <= 100:
             raise ValueError("second_lot.stop_pct must be above 0 and at most 100")
         datetime.strptime(hold_until, "%H:%M")
@@ -118,6 +119,7 @@ class SecondLot:
         self.count_from = str(count_from)     # earlier days stay on record but are not judged
         self.stop_pct, self.hold_until, self.lots = float(stop_pct), hold_until, lots or {}
         self.max_daily_loss, self.source = max_daily_loss, source
+        self.lot_of = lot_of          # lot of one contract: it can differ between expiries
         self.rule = f"stop{self.stop_pct:g}-until{hold_until}"
         self._db = str(db_path or DB_PATH)
         self._lock = threading.RLock()
@@ -157,6 +159,8 @@ class SecondLot:
         lot = self.lots.get((pos.underlying or "").upper())
         if not lot or pos.entry_price <= 0:
             return
+        if self.lot_of:
+            lot = self.lot_of(pos.symbol, pos.security_id, pos.exchange_segment) or lot
         now = now or datetime.now(IST)
         p = {"rule": self.rule, "source": self.source, "day": now.date().isoformat(),
              "symbol": pos.symbol, "security_id": pos.security_id,

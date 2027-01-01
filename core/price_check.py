@@ -21,6 +21,7 @@ WORSE = 0.015           # slippage may push a fill this far past the minute's ra
 BETTER = 0.002          # ...but never in the bot's favour, beyond rounding
 CARRY_SEC = 10          # a fill this early in a minute may use the previous minute's price
 RETRY_SEC = 300
+PAUSE_SEC = 1.0         # Dhan refuses a burst of more than five requests in a second
 
 
 def fill_problem(price: float, when: datetime, buying: bool, candles: dict[str, tuple]) -> str | None:
@@ -47,6 +48,8 @@ def check_day(trades: list[dict], fetch) -> dict:
             result["unchecked"].append(symbol)
             continue
         if sid not in cache:
+            if cache:
+                time.sleep(PAUSE_SEC)
             cache[sid] = fetch(sid, "BSE_FNO" if symbol.startswith(("SENSEX", "BANKEX")) else "NSE_FNO")
         long = t["direction"] == "LONG"
         found = [fill_problem(t[f"{side}_price"], datetime.fromisoformat(t[f"{side}_time"]), buying, cache[sid])
