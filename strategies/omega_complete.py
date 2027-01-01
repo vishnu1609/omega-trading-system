@@ -337,6 +337,8 @@ class OmegaStrategy:
         self._record_signal_audit(payload, "EXECUTED", trade_symbol=trade_symbol)
         for pos in positions:
             pos.ml_signal_id = payload.get("ml_signal_id") or 0
+            if self.experience:
+                self.experience.opened(pos, payload)
         muse = getattr(self, "muse", None)
         if muse:  # the trade is already open; Muse only leaves an opinion on it
             try:
@@ -2425,6 +2427,7 @@ class OmegaStrategy:
         return 65
 
     allow_new_spreads = True   # set from settings; open spreads are managed either way
+    experience = None          # memory of similar trades (core/experience.py); advice only
     second_lot = None          # paper experiment (core/second_lot.py); records only, never trades
 
     def _place_exit_at(self, exit_signal: Signal, direction: str, ltp: float) -> float:

@@ -220,12 +220,12 @@ input[type=number]{width:104px;font-variant-numeric:tabular-nums}
 (() => {
 let csrf = '__CSRF_TOKEN__';
 const $ = id => document.getElementById(id);
-const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance'],['forecast','Forecast'],['second','Second lot']];
+const NAV = [['overview','Today'],['trades','Trades'],['performance','Performance'],['forecast','Forecast'],['experience','Experience'],['second','Second lot']];
 const MORE = [['signals','Signals'],['chain','Option chain'],['reverse','Trade review'],['risk','Risk'],['ml','ML engine'],['system','System'],['goal','Goal']];
 const opened = new Set();
 let filter = 'all', more = false;
 let S = null, P = null, view = 'overview', offline = false, armed = null;
-let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false}, second = {data:null, error:''}, outlook = {data:null, error:''};
+let chain = {ul:'NIFTY', data:null, loading:false, scroll:false}, review = {data:null, loading:false}, second = {data:null, error:''}, outlook = {data:null, error:''}, memory = {data:null, error:''};
 let perfKey = null, lastSwing = null, swingQuiet = 0;
 
 /* Formatting */
@@ -471,6 +471,23 @@ const VIEWS = {
       (d.days.length > 1 ? `<section><h2>Earlier days, ${esc(rule.judge)}</h2><div class="panel flush"><div class="scroll"><table><thead><tr><th>Day</th><th class="r">Muse</th><th class="r">Formula</th><th class="r">What happened</th></tr></thead><tbody>${d.days.slice(1).map(x => `<tr><td>${longDay(x.day)}</td>${['muse', 'formula'].map(w => `<td class="r">${x.by[w] ? `${lean(x.by[w].up[rule.judge])} ${pct(x.by[w].up[rule.judge])}` : '–'}</td>`).join('')}<td class="r">${move(x.moves?.[rule.judge])}</td></tr>`).join('')}</tbody></table></div></div></section>` : '');
   },
 
+  experience() {
+    const d = memory.data;
+    if (!d) return head('Experience') + `<div class="panel flush">${memory.error ? empty('Could not load the memory', esc(memory.error)) : empty('Loading', 'Reading what the bot remembers.')}</div>`;
+    const h = d.homework, p = h?.practice, live = d.live, count = d.cases.past + d.cases.live;
+    const pct = v => `<span class="num ${tone(v)}">${v > 0 ? '+' : v < 0 ? '−' : ''}${n(Math.abs(v) * 100, 1)}%</span>`;
+    const say = {collecting:['Not enough trades to judge yet', ''], unproven:['Not proven yet', 'Trades it liked and trades it did not like are too close to tell apart from luck.'],
+      useful:['It can tell better trades from worse ones', 'The trades it liked did better by more than luck, but they do not yet make money by themselves.'],
+      strong:['The trades it liked made money', 'They beat the rest and made money by themselves, by more than luck.']};
+    const marks = g => [['Trades it liked', g.take_avg == null ? 'None yet' : `${pl(g.take_avg, 0)} each, ${n(g.take_win * 100, 0)}% won, ${plural(g.take, 'trade')}`], ['All the others', g.skip_avg == null ? 'None yet' : `${pl(g.skip_avg, 0)} each, ${n(g.skip_win * 100, 0)}% won, ${plural(g.skip, 'trade')}`]];
+    return head('Experience', '<span class="tag">Advice only</span>') +
+      `<p class="sec">When a trade opens, the bot looks up the 50 most similar trades it has seen and notes how they ended. After the close it checks its notes, adds the day to its memory and tests itself again on everything it knows. It never changes a trade.</p>` +
+      strip([['Trades remembered', count.toLocaleString('en-IN'), d.from ? `${longDay(d.from)} ${d.from.slice(0, 4)} to ${longDay(d.to)} ${d.to.slice(0, 4)}` : ''], ['From past data', d.cases.past.toLocaleString('en-IN'), 'Its own rules, replayed'], ['From live trades', d.cases.live.toLocaleString('en-IN'), 'Added each evening'], ['Last homework', h ? longDay(h.day) : 'None yet', h ? `Learned from ${plural(h.learned, 'new trade')}` : 'Runs at 15:45']]) +
+      `<div class="two"><section><h2>Practice on past data</h2><div class="panel"><p class="verdict">${p ? say[p.state][0] : 'Waiting for the first homework'}</p><p class="sec" style="margin-bottom:20px">${p ? `${say[p.state][1]} Each trade was judged using only earlier days.` : 'It runs at 15:45 on the next trading day.'}</p>${p ? facts(marks(p)) : ''}</div></section>
+      <section><h2>Live trades</h2><div class="panel"><p class="verdict">${live.state === 'collecting' ? `${live.done || 0} of ${d.look} trades` : say[live.state][0]}</p><p class="sec" style="margin-bottom:20px">${live.state === 'collecting' ? 'This is the fair test: trades it had never seen. It is judged once the count is full.' : say[live.state][1]}</p>${live.take_avg != null ? facts(marks(live)) : ''}</div></section></div>
+      <section><h2>Its notes</h2><div class="panel flush">${d.notes.length ? `<div class="scroll"><table><thead><tr><th>Trade</th><th class="r">Similar trades made</th><th class="r">Won</th><th class="r">This one made</th></tr></thead><tbody>${d.notes.map(x => `<tr><td>${esc(contract(x.symbol))}<small>${stamp(x.entry_time)}</small></td><td class="r">${x.expected == null ? '–' : pct(x.expected)}</td><td class="r">${x.win == null ? '–' : `${n(x.win * 100, 0)}%`}</td><td class="r">${x.ret == null ? '<span class="muted">Waiting</span>' : `${pct(x.ret)}<small>${pl(x.net, 0)}</small>`}</td></tr>`).join('')}</tbody></table></div>` : empty('No notes yet', 'The first one is made with the next trade.')}</div></section>`;
+  },
+
   second() {
     const d = second.data;
     if (!d) return head('Second lot') + `<div class="panel flush">${second.error ? empty('Could not load the experiment', esc(second.error)) : empty('Loading', 'Reading the saved pairs.')}</div>`;
@@ -588,7 +605,7 @@ function chrome() {
 }
 function clock() { const c = $('clock'); if (c) c.textContent = new Date().toLocaleTimeString('en-GB', {timeZone:'Asia/Kolkata'}) + ' IST'; }
 function toast(msg) { const t = $('toast'); t.className = 'toast'; t.textContent = msg; clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; t.textContent = ''; }, 4000); }
-function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); if (v === 'forecast') loadOutlook().then(() => { if (view === 'forecast') paint(true); }); if (v === 'second') loadSecond().then(() => { if (view === 'second') paint(true); }); }
+function go(v) { if (!VIEWS[v]) return; view = v; if (MORE.some(([id]) => id === v)) more = true; disarm(); chrome(); paint(true); window.scrollTo(0, 0); if (v === 'chain' && !chain.data && !chain.loading) loadChain('NIFTY'); if (v === 'experience') loadMemory().then(() => { if (view === 'experience') paint(true); }); if (v === 'forecast') loadOutlook().then(() => { if (view === 'forecast') paint(true); }); if (v === 'second') loadSecond().then(() => { if (view === 'second') paint(true); }); }
 
 /* Data */
 async function getJson(url, opts) { const r = await fetch(url, opts); if (!r.ok) throw new Error(`Server error ${r.status}`); return r.json(); }
@@ -600,6 +617,7 @@ async function poll() {
     if (key !== perfKey) { P = await getJson('/api/performance', {signal: AbortSignal.timeout(8000)}); perfKey = key; }
     if (view === 'second') await loadSecond();
     if (view === 'forecast') await loadOutlook();
+    if (view === 'experience') await loadMemory();
     swing();
   } catch (e) { offline = true; }
   if (S) { chrome(); paint(); } else $('view').innerHTML = empty('The bot is not responding', 'Start it with main.py. This page will reconnect by itself.');
@@ -613,6 +631,9 @@ function swing() {
 }
 async function loadOutlook() {
   try { outlook = {data: await getJson('/api/forecast', {signal: AbortSignal.timeout(8000)}), error:''}; } catch (e) { outlook.error = /404/.test(e.message) ? 'The bot is still running the older version. Restart it to start the forecast.' : e.message; }
+}
+async function loadMemory() {
+  try { memory = {data: await getJson('/api/experience', {signal: AbortSignal.timeout(8000)}), error:''}; } catch (e) { memory.error = /404/.test(e.message) ? 'The bot is still running the older version. Restart it to start learning from similar trades.' : e.message; }
 }
 async function loadSecond() {
   try { second = {data: await getJson('/api/second_lot', {signal: AbortSignal.timeout(8000)}), error:''}; } catch (e) { second.error = /404/.test(e.message) ? 'The bot is still running the older version. Restart it to start the experiment.' : e.message; }

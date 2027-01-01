@@ -50,6 +50,9 @@ muse:                           # Meta's Muse: opinion on each opened trade, nev
 forecast:                       # morning up/down odds from news and world markets; never used for trading
   enabled: true
 
+experience:                     # looks up similar past trades, does homework after the close; never used for trading
+  enabled: true
+
 telegram:
   enabled: true
   bot_token: "${TELEGRAM_BOT_TOKEN}"

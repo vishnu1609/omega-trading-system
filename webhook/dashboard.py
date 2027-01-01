@@ -486,6 +486,13 @@ def api_second_lot():
             "replay": SecondLot(**args, source="replay").summary()}
 
 
+@router.get("/api/experience")
+def api_experience():
+    """What the bot remembers, its notes on live trades and its latest homework. Read only."""
+    from core import experience
+    return experience.summary()
+
+
 @router.get("/api/forecast")
 def api_forecast():
     """The morning forecasts and how they turned out. Read only."""

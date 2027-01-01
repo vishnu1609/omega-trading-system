@@ -538,6 +538,15 @@ def main() -> None:
             api_key=resolve_env(muse_cfg.get("api_key", "")) if muse_cfg.get("enabled") else "",
             model=muse_cfg.get("model", "muse-spark-1.3"))
 
+    experience = None
+    if settings.get("experience", {}).get("enabled"):
+        try:
+            from core.experience import Experience
+            experience = strategy.experience = Experience(
+                freeze_watch.is_trading_day, lambda day: OmegaDB.get().get_trades(limit=200, date=day))
+        except Exception as e:
+            log.warning("Experience is off: %s", e)
+
     log.info("Entering main loop — waiting for signals...")
     monitor_interval = 1
     margin_sync_interval = 180  # sync broker margin every 3 minutes
@@ -558,6 +567,8 @@ def main() -> None:
             freeze_watch.tick(datetime.now(IST), pm.open_count)
             if forecast:
                 forecast.tick()
+            if experience:
+                experience.tick()
             today = datetime.now(IST).date()
             if today != _last_trading_date:
                 log.info("New trading day detected: %s → %s", _last_trading_date, today)

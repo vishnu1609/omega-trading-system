@@ -274,3 +274,17 @@ def test_dashboard_serves_it_with_the_bot_stopped(tmp_path, monkeypatch):
     app.include_router(dash.router)
     d = TestClient(app).get("/api/second_lot").json()
     assert d["running"] is False and d["verdict"]["state"] == "collecting" and d["replay"]["days"] == []
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_experience_notes_a_real_buy_without_changing_it(env, tmp_path, on):  # noqa: F811
+    from core.experience import Experience, summary
+    path = tmp_path / "e.db"
+    memory = Experience(lambda d: True, lambda day: [], path)
+    env.s.experience = memory if on else None
+    env.s.option_chain.resolve_lot_size = lambda *_a, **_k: 65
+    env.s.process_signal({"symbol": "NIFTY", "side": "BUY_CE", "close": 26000.0, "sl": 25900.0,
+                          "volatility_regime": "TRENDING", "confidence": "HIGH", "score": 90, "atr": 40.0})
+    p = env.pm.open_positions[0]
+    assert (len(env.pm.open_positions), p.quantity % 65) == (1, 0)
+    assert [n["entry_time"] for n in summary(path)["notes"]] == ([p.entry_time.isoformat()] if on else [])
