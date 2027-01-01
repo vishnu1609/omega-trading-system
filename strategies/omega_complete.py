@@ -37,7 +37,7 @@ from core.cost_engine import leg_charges
 from core.broker_base import BrokerBase
 from core.instrument_selector import InstrumentSelector
 from core.option_chain import OptionChainResolver, OptionContract
-from core.order_manager import OrderManager, Signal, StopState
+from core.order_manager import OrderManager, Signal, OrderState
 from core.position_manager import Position, PositionManager
 from core.risk_engine import RiskEngine
 from core.signal_generator import YAHOO_SYMBOLS
@@ -1172,6 +1172,7 @@ class OmegaStrategy:
         if not resp:
             return
 
+        quantity = resp.fill_quantity or quantity       # a real order can be filled in part
         fill_price = resp.fill_price if resp.fill_price > 0 else entry_price
         if fill_price <= 0 and asset == "options":
             log.warning("No option premium available for %s — cannot calculate P&L accurately, skipping trade", trade_symbol)
@@ -2407,6 +2408,25 @@ class OmegaStrategy:
     breakout = None            # trial without orders (core/breakout.py); records only
     second_lot = None          # paper experiment (core/second_lot.py); records only, never trades
 
+    def _sell_now(self, pos: Position, quantity: int, price: float, tag: str) -> OrderState:
+        """Send the exit order and report what was really filled. Nothing filled means nothing may be booked."""
+        order = Signal(strategy=pos.strategy, symbol=pos.symbol, security_id=pos.security_id,
+                       exchange_segment=pos.exchange_segment, side="EXIT", quantity=quantity,
+                       price=price if self.mode == "paper" else 0,      # live orders are priced from a fresh quote
+                       tag=f"{pos.strategy}_{pos.symbol}_{int(time.time())}_{tag}")
+        resp = self.om.place_exit(order, pos.direction)
+        done = self.om.settle(resp, quantity, price) if resp else OrderState()
+        if done is None or done.sold < quantity:
+            log.error("EXIT INCOMPLETE: %s, %s of %d filled", pos.symbol, done.sold if done else "unknown", quantity)
+            self._warn_not_sold(pos, "The exit order was not fully filled.")
+        return done or OrderState()
+
+    def _warn_not_sold(self, pos: Position, why: str) -> None:
+        if time.time() >= self._stop_told.get(pos.security_id, 0):
+            self._stop_told[pos.security_id] = time.time() + 600
+            self.tg.send(f"NOT SOLD YET: {pos.symbol}\n{why} The bot keeps trying. "
+                         "Please check the order in the Dhan app.")
+
     def _place_exit_at(self, exit_signal: Signal, direction: str, ltp: float) -> float:
         """Send an exit and return the price to book: the fill, or ltp without one.
 
@@ -2429,7 +2449,7 @@ class OmegaStrategy:
         now = time.time()
         if pos.sl_order_id and (ltp <= pos.stop_level or now >= self._stop_check.get(pos.security_id, 0)):
             self._stop_check[pos.security_id] = now + STOP_CHECK_SEC
-            state = self.om.stop_state(pos.sl_order_id)
+            state = self.om.order_state(pos.sl_order_id)
             if state and state.sold:
                 return not self._exit_position(pos, ltp, "TRAIL_SL")
             if state and state.gone:             # refused, expired, or lost in a restart
@@ -2441,7 +2461,7 @@ class OmegaStrategy:
         if now < self._stop_retry.get(pos.security_id, 0):
             return True
         if pos.sl_order_id:
-            state = self.om.end_stop(pos.sl_order_id)
+            state = self.om.end_order(pos.sl_order_id)
             if state is None:
                 self._stop_retry[pos.security_id] = now + STOP_RETRY_SEC
                 return True
@@ -2461,14 +2481,11 @@ class OmegaStrategy:
     def _clear_stop(self, pos: Position):
         """Before the bot sells: what the exchange's stop already sold, or None if that is not known yet."""
         if not pos.sl_order_id:
-            return StopState()
-        state = self.om.end_stop(pos.sl_order_id)
+            return OrderState()
+        state = self.om.end_order(pos.sl_order_id)
         if state is None:
             log.error("NOT SOLD YET: %s, the exchange has not confirmed that its stop order is cancelled", pos.symbol)
-            if time.time() >= self._stop_told.get(pos.security_id, 0):
-                self._stop_told[pos.security_id] = time.time() + 600
-                self.tg.send(f"NOT SOLD YET: {pos.symbol}\nThe exchange has not confirmed that its stop order is "
-                             "cancelled. The bot keeps trying. Please check the order in the Dhan app.")
+            self._warn_not_sold(pos, "The exchange has not confirmed that its stop order is cancelled.")
         return state
 
     def _partial_exit(self, pos, exit_qty: int, price: float) -> bool:
@@ -2485,24 +2502,18 @@ class OmegaStrategy:
             self._exit_position(pos, price, "TRAIL_SL")
             return False
         pos.sl_order_id, pos.stop_level = "", 0.0     # the next round places one for what is left
-        exit_tag = f"{pos.strategy}_{pos.symbol}_{int(time.time())}_partial"
-        exit_signal = Signal(
-            strategy=pos.strategy,
-            symbol=pos.symbol,
-            security_id=pos.security_id,
-            exchange_segment=pos.exchange_segment,
-            side="EXIT",
-            quantity=exit_qty,
-            price=0,
-            tag=exit_tag,
-        )
-        price = self._place_exit_at(exit_signal, pos.direction, price)
+        done = self._sell_now(pos, exit_qty, price, "partial")
+        if not done.sold:
+            return False
+        self._book_part(pos, done.sold, done.price, "PARTIAL_TP")
+        return True
 
+    def _book_part(self, pos, exit_qty: int, price: float, reason: str) -> None:
         pos.quantity -= exit_qty
         pos.partial_exit_done = True
-        trade = self.pm.record_partial_exit(pos, exit_qty, price, "PARTIAL_TP")
+        trade = self.pm.record_partial_exit(pos, exit_qty, price, reason)
         if self.second_lot:
-            self.second_lot.bot_sold(pos, exit_qty, price, "PARTIAL_TP")
+            self.second_lot.bot_sold(pos, exit_qty, price, reason)
         charges = leg_charges(pos.entry_price, price, exit_qty, pos.is_long)
         trade.apply_charges(charges)
         pos.partial_pnl -= charges
@@ -2512,7 +2523,7 @@ class OmegaStrategy:
             self.guardrails.release_allocation(pos.symbol, pos.entry_price * exit_qty)
         if self.wallet:
             margin_released = pos.entry_price * exit_qty
-            self.wallet.release_margin(margin_released, pnl, pos.symbol, "PARTIAL_TP")
+            self.wallet.release_margin(margin_released, pnl, pos.symbol, reason)
 
         try:
             OmegaDB.get().record_trade(
@@ -2528,13 +2539,12 @@ class OmegaStrategy:
         except Exception as e:
             log.warning("DB partial exit record failed: %s", e)
 
-        self.tg.sl_hit(pos.symbol, round(pnl, 2), reason="PARTIAL_TP",
+        self.tg.sl_hit(pos.symbol, round(pnl, 2), reason=reason,
                        entry=pos.entry_price, exit_price=price,
                        duration=f"partial {exit_qty}qty")
 
         log.info("PARTIAL EXIT done: %s pnl=₹%.2f, remaining qty=%d",
                  pos.symbol, pnl, pos.quantity)
-        return True
 
     def _is_sl_skipped(self, pos, ltp: float) -> bool:
         active_sl = pos.trail_sl if pos.trail_sl > 0 else pos.sl_price
@@ -2557,7 +2567,7 @@ class OmegaStrategy:
         if pos.is_spread:
             self._exit_spread(pos, ltp, reason)
         elif not self._exit_position(pos, ltp, reason):
-            raise RuntimeError("not sold: the exchange has not confirmed that its stop order is cancelled")
+            raise RuntimeError("not fully sold yet, the bot keeps trying")
         return ltp
 
     def square_off_all(self) -> None:
@@ -2614,23 +2624,18 @@ class OmegaStrategy:
             except Exception as e:
                 log.error("GROWW EXIT FAILED: %s %s — %s", pos.symbol, reason, e)
         else:
-            exit_tag = f"{pos.strategy}_{pos.symbol}_{int(time.time())}_{reason.lower()}"
-            exit_signal = Signal(
-                strategy=pos.strategy,
-                symbol=pos.symbol,
-                security_id=pos.security_id,
-                exchange_segment=pos.exchange_segment,
-                side="EXIT",
-                quantity=left,
-                price=0,
-                tag=exit_tag,
-            )
-            if left:
-                price = self._place_exit_at(exit_signal, pos.direction, price)
+            done = self._sell_now(pos, left, price, reason.lower()) if left else OrderState()
             if stop.sold:
                 log.warning("STOP FILLED: the exchange sold %d of %d %s at %.2f",
                             stop.sold, pos.quantity, pos.symbol, stop.price)
-                price = round((stop.price * (pos.quantity - left) + price * left) / pos.quantity, 2)
+            sold = stop.sold + done.sold
+            if sold:
+                price = round((stop.price * stop.sold + done.price * done.sold) / sold, 2)
+            if sold < pos.quantity:
+                pos.sl_order_id, pos.stop_level = "", 0.0       # finished; the next round places a new one
+                if sold:
+                    self._book_part(pos, sold, price, reason)
+                return False
         trade = self.pm.close_position(pos.security_id, price, reason)
         if trade:
             if self.second_lot:

@@ -446,7 +446,7 @@ class TestBrokerNightmares:
             side="BUY_CE", quantity=75, price=150.0,
         )
         resp = order_manager.place_entry(signal, MagicMock(allow_new_trade=MagicMock(return_value=True)))
-        assert resp is not None
+        assert (resp.fill_price, resp.fill_quantity) == (150.0, 75)     # bought, so it must be tracked
 
     def test_ltp_returns_zero(self, mock_broker, order_manager):
         """Broker LTP = 0. Limit price estimation must not place at ₹0."""

@@ -16,6 +16,7 @@ class Exchange:
 
     def __init__(self, broker, monkeypatch):
         self.stops, self.sales, self.silent, self.fill_first, self.n = {}, [], False, 0, 0
+        self.fills = None                 # None: fill every order at once. A number: fill only that many, then wait
         for name in ("place_order", "cancel_order", "get_order_status"):
             monkeypatch.setattr(broker, name, getattr(self, name))
         monkeypatch.setattr(broker, "check_pending_sl_orders", lambda: [])
@@ -26,6 +27,12 @@ class Exchange:
             self.stops[str(self.n)] = {"orderStatus": "PENDING", "filledQty": 0, "averageTradedPrice": 0,
                                        "quantity": order.quantity, "level": order.trigger_price}
             return OrderResponse(order_id=str(self.n), status="PENDING")
+        if self.fills is not None:
+            oid, got = str(self.n), self.fills
+            self.stops[oid] = {"orderStatus": "PENDING", "filledQty": 0, "averageTradedPrice": 0, "quantity": order.quantity, "level": 0}
+            if got:
+                self.fill(oid, got, 94.0)
+            return OrderResponse(order_id=oid, status="TRANSIT")
         if order.transaction_type == "SELL":
             self.sales.append(order.quantity)
         return OrderResponse(order_id=str(self.n), status="TRADED", fill_price=order.price, fill_quantity=order.quantity)
@@ -142,3 +149,49 @@ def test_paper_stops_lost_in_a_restart_do_not_trap_the_trade(stale_chain):  # no
     pos, = stale_chain.pm.open_positions
     stale_chain.broker._pending_sl.clear()
     assert stale_chain.s._exit_position(pos, 95.0, "TRAIL_SL") and not stale_chain.pm.open_positions
+
+
+# ── fills are booked only when the exchange confirms them ──────────────
+def test_a_failed_sale_is_not_booked_as_sold(held):
+    held.x.fills = 0
+    assert held.s._exit_position(held.pos, 95.0, "TRAIL_SL") is False
+    assert held.pm.open_positions == [held.pos] and not held.pm.closed_trades and held.pos.quantity == 65
+    held.x.fills = None
+    held.s.om._orders.clear()                              # the next try comes a second later, under a new tag
+    price(held, 101.0)
+    assert held.x.resting == [50.0]                        # protected again while it waits
+    assert held.s._exit_position(held.pos, 95.0, "TRAIL_SL") and len(held.pm.closed_trades) == 1
+
+
+def test_a_sale_filled_in_part_books_only_that_part(held):
+    held.pos.quantity, held.x.fills = 130, 65
+    assert held.s._exit_position(held.pos, 95.0, "TRAIL_SL") is False
+    assert held.pos.quantity == 65
+    t, = held.pm.closed_trades
+    assert (t.quantity, t.exit_price) == (65, 94.0)
+
+
+def test_a_late_fill_is_booked_at_its_real_price(held):
+    held.x.fills = 65
+    assert held.s._exit_position(held.pos, 95.0, "TRAIL_SL")
+    assert held.pm.closed_trades[0].exit_price == 94.0
+
+
+@pytest.mark.parametrize("fills,opened", [(0, []), (65, [65])])
+def test_a_buy_opens_only_what_was_filled(stale_chain, monkeypatch, fills, opened):  # noqa: F811
+    monkeypatch.setattr(om_mod.time, "sleep", lambda *_: None)
+    x = Exchange(stale_chain.broker, monkeypatch)
+    x.fills = fills
+    stale_chain.s.live_feed = Feed(100.0)
+    stale_chain.s.process_signal(dict(BUY))
+    assert [p.quantity for p in stale_chain.pm.open_positions] == opened
+
+
+def test_a_buy_without_an_answer_warns_and_opens_nothing(stale_chain, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(om_mod.time, "sleep", lambda *_: None)
+    x = Exchange(stale_chain.broker, monkeypatch)
+    x.fills, x.silent = 0, True
+    stale_chain.s.live_feed = Feed(100.0)
+    stale_chain.s.process_signal(dict(BUY))
+    assert not stale_chain.pm.open_positions
+    assert any("CHECK THE DHAN APP" in str(c) for c in stale_chain.s.tg.send.call_args_list)

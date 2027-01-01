@@ -114,9 +114,9 @@ def main() -> None:
     mode = "live" if args.live else settings.get("strategy", {}).get("mode", "paper")
 
     if mode == "live":
-        # Orders are booked as filled before Dhan confirms them, and a sale that fails is
-        # booked as sold. Neither has been tried with real orders.
-        sys.exit("Live trading is locked: real order fills are not handled safely yet. Use paper mode.")
+        # Order handling has only ever been tested against a pretend exchange, an order that times
+        # out can be sent twice, and the two-legged trades still book fills without checking.
+        sys.exit("Live trading is locked: it has never been tried with real orders. Use paper mode.")
         print("\n" + "=" * 50)
         print("  WARNING: LIVE TRADING MODE")
         print("  Real money will be used for orders.")

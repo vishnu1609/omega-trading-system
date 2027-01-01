@@ -83,8 +83,8 @@ class ManagedOrder:
 
 
 @dataclass
-class StopState:
-    """A stop order at the exchange: how much it has sold, at what price, and whether it is finished."""
+class OrderState:
+    """An order at the exchange: how much was filled, at what price, and whether it is finished."""
     sold: int = 0
     price: float = 0.0
     gone: bool = True
@@ -147,6 +147,17 @@ class OrderManager:
                       signal.quantity, resp.order_id, resp.raw)
             return None   # nothing was bought, so no position may be opened
         if resp:
+            done = self.settle(resp, signal.quantity, limit_price)
+            if done is None:
+                log.critical("Entry UNCONFIRMED: %s (id=%s)", signal.symbol, resp.order_id)
+                if self._telegram:
+                    self._telegram.send(f"CHECK THE DHAN APP: the order for {signal.symbol} was sent but Dhan has not "
+                                        "said whether it was filled. The bot is not watching it.")
+                return None
+            if not done.sold:
+                log.warning("Entry NOT FILLED: %s %s, order cancelled", signal.side, signal.symbol)
+                return None
+            resp.status, resp.fill_price, resp.fill_quantity = "TRADED", done.price, done.sold
             managed = ManagedOrder(
                 signal=signal,
                 order_id=resp.order_id,
@@ -234,12 +245,12 @@ class OrderManager:
                  txn_type, security_id, trigger_price, limit_price, buffer_pct)
         return self._place_with_retry(order)
 
-    def stop_state(self, order_id: str) -> StopState | None:
-        """What became of a stop order, or None if the broker gave no clear answer."""
+    def order_state(self, order_id: str) -> OrderState | None:
+        """What became of an order, or None if the broker gave no clear answer."""
         try:
             raw = self.broker.get_order_status(order_id)
         except BrokerError as exc:
-            log.warning("Stop order %s: no answer (%s)", order_id, exc)
+            log.warning("Order %s: no answer (%s)", order_id, exc)
             return None
         raw = raw[0] if isinstance(raw, list) and raw else raw
         if not isinstance(raw, dict):
@@ -250,16 +261,35 @@ class OrderManager:
         price = float(raw.get("averageTradedPrice") or raw.get("fillPrice") or 0)
         if (sold and price <= 0) or (traded and not sold) or not status:
             return None                       # sold, but the price or size is not there yet
-        return StopState(sold, price, traded or status in ("CANCELLED", "REJECTED", "EXPIRED"))
+        return OrderState(sold, price, traded or status in ("CANCELLED", "REJECTED", "EXPIRED"))
 
-    def end_stop(self, order_id: str, tries: int = 4) -> StopState | None:
-        """Cancel a stop order and wait until the broker says it is finished. None if it will not say."""
+    def settle(self, resp: OrderResponse, quantity: int, price: float, wait: float = 3.0) -> OrderState | None:
+        """How much of an order was really filled. Waits a moment, then cancels what is left.
+
+        `quantity` and `price` are what was asked for, used if the broker says "filled" without the details.
+        None means the broker will not say, so nothing may be assumed."""
+        if resp.status == "TRADED" and resp.fill_price > 0 and resp.fill_quantity > 0:
+            return OrderState(resp.fill_quantity, resp.fill_price)
+        if resp.status == "REJECTED":
+            return OrderState()
+        for _ in range(int(wait / 0.5)):
+            state = self.order_state(resp.order_id)
+            if state and state.gone:
+                return state
+            time.sleep(0.5)
+        state = self.end_order(resp.order_id)
+        if state is None and resp.status == "TRADED":
+            return OrderState(resp.fill_quantity or quantity, price)
+        return state
+
+    def end_order(self, order_id: str, tries: int = 4) -> OrderState | None:
+        """Cancel an order and wait until the broker says it is finished. None if it will not say."""
         for attempt in range(tries):
             try:
                 self.broker.cancel_order(order_id)
             except BrokerError as exc:        # also how a broker answers when it has just been filled
-                log.warning("Stop order %s: cancel refused (%s)", order_id, exc)
-            state = self.stop_state(order_id)
+                log.warning("Order %s: cancel refused (%s)", order_id, exc)
+            state = self.order_state(order_id)
             if state and state.gone:
                 return state
             if attempt < tries - 1:
